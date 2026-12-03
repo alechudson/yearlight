@@ -7,9 +7,10 @@
 #define YL_TERMINATOR_SEC 1800
 #define YL_STALE_SEC 7200
 #define YL_GLOBE_TILT_MAX 40.0
-#define YL_PERSIST_VERSION 1
+#define YL_PERSIST_VERSION 2
 #define YL_LAND_CACHE_VERSION 2
 #define YL_LAND_CHUNK_BYTES 240
+#define YL_MAX_RAIN_SPANS 8
 
 typedef enum {
   YL_ICON_NONE = -1,
@@ -59,6 +60,16 @@ typedef struct {
 } YlSolarPhase;
 
 typedef struct __attribute__((packed)) {
+  int64_t start; // Unix seconds
+  int64_t end;   // Unix seconds
+} YlRainSpan;
+
+typedef struct {
+  int16_t x0;
+  int16_t x1;
+} YlRulerSpan;
+
+typedef struct __attribute__((packed)) {
   uint8_t version;
   uint8_t has_loc;
   uint8_t has_weather;
@@ -71,6 +82,8 @@ typedef struct __attribute__((packed)) {
   int32_t utc_offset;
   uint8_t solar_count;
   YlSolarDay solar_days[4];
+  uint8_t rain_count;
+  YlRainSpan rain_spans[YL_MAX_RAIN_SPANS];
 } YlPersistWx;
 
 typedef struct {
@@ -173,6 +186,8 @@ int yl_lit_star_count(int yday_0_based);
 bool yl_is_season_star(int index, int year);
 
 YlParseResult yl_parse_payload(const char *csv, int64_t now_sec, YlPersistWx *out);
+int yl_ruler_rain_spans(const YlPersistWx *wx, const YlSolarPhase *phase,
+                        int16_t left, int16_t right, YlRulerSpan *out, int max_out);
 
 void yl_format_time(int hour, int minute, bool is_24h, char *buf, size_t buf_size);
 void yl_format_solar_time(int64_t unix_sec, bool has_offset, int32_t utc_offset,

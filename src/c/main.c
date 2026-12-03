@@ -143,6 +143,7 @@ static uint8_t s_h_ink = 0;
 static int s_h_mood = -2;
 static int s_h_moon = -1;
 static int16_t s_h_ruler_x = -1;
+static uint32_t s_h_rain_hash = 0;
 static char s_h_start_text[16];
 static char s_h_end_text[16];
 static int s_h_time_key = -1;
@@ -248,7 +249,8 @@ static bool wx_content_equal(const YlPersistWx *a, const YlPersistWx *b) {
   if (a->has_loc != b->has_loc || a->has_weather != b->has_weather ||
       a->lat != b->lat || a->lon != b->lon ||
       a->temp != b->temp || a->code != b->code ||
-      a->utc_offset != b->utc_offset || a->solar_count != b->solar_count)
+      a->utc_offset != b->utc_offset || a->solar_count != b->solar_count ||
+      a->rain_count != b->rain_count)
     return false;
   for (uint8_t i = 0; i < a->solar_count; i++) {
     if (a->solar_days[i].day != b->solar_days[i].day ||
@@ -256,7 +258,19 @@ static bool wx_content_equal(const YlPersistWx *a, const YlPersistWx *b) {
         a->solar_days[i].sunset != b->solar_days[i].sunset)
       return false;
   }
+  for (uint8_t i = 0; i < a->rain_count; i++) {
+    if (a->rain_spans[i].start != b->rain_spans[i].start ||
+        a->rain_spans[i].end != b->rain_spans[i].end)
+      return false;
+  }
   return true;
+}
+
+static uint32_t rain_signature(const YlPersistWx *wx) {
+  uint32_t h = yl_fnv1a(2166136261u, &wx->rain_count, sizeof(wx->rain_count));
+  if (wx->rain_count > 0)
+    h = yl_fnv1a(h, (const uint8_t *)wx->rain_spans, wx->rain_count * sizeof(YlRainSpan));
+  return h;
 }
 
 static void save_wx_persist(void) {
@@ -599,12 +613,17 @@ static void draw_battery(GContext *ctx, const YlTheme *th, int percent, bool cha
   s_bat_clear_x = clear_x;
 }
 
-static void draw_ruler_bar(GContext *ctx, int16_t left, int16_t right, int16_t dot_x, const YlTheme *th) {
+static void draw_ruler_bar(GContext *ctx, int16_t left, int16_t right, int16_t dot_x,
+                           const YlSolarPhase *phase, const YlTheme *th) {
   const int16_t y = RULER_Y;
   graphics_context_set_fill_color(ctx, th->ink);
   graphics_fill_rect(ctx, GRect(left, y, right - left + 1, 1), 0, GCornerNone);
   graphics_fill_rect(ctx, GRect(left, y - 3, 1, 7), 0, GCornerNone);
   graphics_fill_rect(ctx, GRect(right, y - 3, 1, 7), 0, GCornerNone);
+  YlRulerSpan bars[YL_MAX_RAIN_SPANS];
+  int n_bars = yl_ruler_rain_spans(&s_wx, phase, left, right, bars, YL_MAX_RAIN_SPANS);
+  for (int i = 0; i < n_bars; i++)
+    graphics_fill_rect(ctx, GRect(bars[i].x0, y - 1, bars[i].x1 - bars[i].x0 + 1, 3), 0, GCornerNone);
   if (dot_x >= 0) {
     graphics_context_set_fill_color(ctx, th->paper);
     graphics_fill_rect(ctx, GRect(dot_x - 5, y - 5, 11, 11), 0, GCornerNone);
@@ -728,11 +747,13 @@ static void layer_update_proc(Layer *layer, GContext *ctx) {
 
   const YlTheme *th = &s_themes[s_theme_idx];
   GColor ink = (s_stale || !s_wx.has_weather) ? th->muted : th->ink;
+  uint32_t rain_sig = rain_signature(&s_wx);
   bool hud_body_dirty = s_force_full || !s_h_valid ||
     s_h_w != w || s_h_h != h || s_h_day_key != day_key ||
     s_h_ink != ink.argb || s_h_mood != mood || s_h_moon != moon ||
     s_h_stale != s_stale || s_h_has_wx != (s_wx.has_weather != 0) ||
     (s_wx.has_weather && s_h_temp != s_wx.temp) ||
+    s_h_rain_hash != rain_sig ||
     strcmp(s_h_start_text, s_r_start_text) != 0 ||
     strcmp(s_h_end_text, s_r_end_text) != 0;
   bool dot_moved = (s_h_ruler_x != ruler_x);
@@ -848,7 +869,7 @@ static void layer_update_proc(Layer *layer, GContext *ctx) {
     if (mood >= 0)
       draw_bit_rows_u16(ctx, YL_WEATHER_ICONS, mood * 16, 16, weather_x - 22, CAPTION_Y + 3, ink);
 
-    draw_ruler_bar(ctx, r_left, r_right, ruler_x, th);
+    draw_ruler_bar(ctx, r_left, r_right, ruler_x, &phase, th);
     draw_tracked(ctx, s_r_start_text, s_small_font, th->ink, SOLAR_LABEL_INSET, SOLAR_LABEL_Y - 2);
     draw_tracked(ctx, s_r_end_text, s_small_font, th->ink,
                  w - SOLAR_LABEL_INSET - tracked_width(s_r_end_text, s_small_font), SOLAR_LABEL_Y - 2);
@@ -864,12 +885,13 @@ static void layer_update_proc(Layer *layer, GContext *ctx) {
     s_h_mood = mood;
     s_h_moon = moon;
     s_h_ruler_x = ruler_x;
+    s_h_rain_hash = rain_sig;
     strncpy(s_h_start_text, s_r_start_text, sizeof(s_h_start_text) - 1);
     strncpy(s_h_end_text, s_r_end_text, sizeof(s_h_end_text) - 1);
   } else if (ruler_only) {
     graphics_context_set_fill_color(ctx, th->paper);
-    graphics_fill_rect(ctx, GRect(0, RULER_Y - 4, w, 9), 0, GCornerNone);
-    draw_ruler_bar(ctx, r_left, r_right, ruler_x, th);
+    graphics_fill_rect(ctx, GRect(0, RULER_Y - 5, w, 11), 0, GCornerNone);
+    draw_ruler_bar(ctx, r_left, r_right, ruler_x, &phase, th);
     s_h_ruler_x = ruler_x;
   }
 

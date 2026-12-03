@@ -447,6 +447,64 @@ static void test_payload_and_solar_phases(void) {
   CHECK(!yl_solar_phase_for(&polar, utc_sec(2026, 12, 21, 12, 0, 0), &cache3).valid, "polar night");
 }
 
+static void test_rain_on_solar_ruler(void) {
+  int64_t rise = utc_sec(2026, 10, 31, 12, 44, 0);   // 7:44a local (-5h)
+  int64_t set  = utc_sec(2026, 10, 31, 23, 44, 0);   // 6:44p local (-5h)
+  int64_t next_rise = utc_sec(2026, 11, 1, 12, 45, 0);
+  int64_t now = utc_sec(2026, 10, 31, 19, 10, 0);    // 2:10p local
+
+  // Dry payload (no ';' trailer): rain_count == 0 and 0 ruler bars.
+  char csv[384];
+  snprintf(csv, sizeof(csv),
+           "30,-97,%lld,66,0,-18000,%lld,%lld,%lld,%lld,%lld,%lld",
+           (long long)(now * 1000LL),
+           (long long)utc_sec(2026, 10, 31, 5, 0, 0), (long long)rise, (long long)set,
+           (long long)utc_sec(2026, 11, 1, 5, 0, 0), (long long)next_rise, (long long)(set + 86400));
+  YlPersistWx wx;
+  CHECK(yl_parse_payload(csv, now, &wx) == YL_PARSE_FULL, "dry payload parses");
+  CHECK(wx.rain_count == 0, "dry payload has 0 rain spans");
+  YlComputedSolarCache cache = {0};
+  YlSolarPhase day_phase = yl_solar_phase_for(&wx, now, &cache);
+  CHECK(day_phase.valid && !day_phase.night, "day phase valid");
+  YlRulerSpan bars[YL_MAX_RAIN_SPANS];
+  CHECK(yl_ruler_rain_spans(&wx, &day_phase, 16, 183, bars, YL_MAX_RAIN_SPANS) == 0, "dry ruler has 0 bars");
+
+  // Two daytime showers (9:00-10:00 and 16:00-17:30) + one overnight shower (02:00-05:00).
+  int64_t sh1_s = utc_sec(2026, 10, 31, 14, 0, 0), sh1_e = utc_sec(2026, 10, 31, 15, 0, 0);
+  int64_t sh2_s = utc_sec(2026, 10, 31, 21, 0, 0), sh2_e = utc_sec(2026, 10, 31, 22, 30, 0);
+  int64_t night_s = utc_sec(2026, 11, 1, 7, 0, 0), night_e = utc_sec(2026, 11, 1, 10, 0, 0);
+  snprintf(csv, sizeof(csv),
+           "30,-97,%lld,66,1,-18000,%lld,%lld,%lld,%lld,%lld,%lld;%lld-%lld,%lld-%lld,%lld-%lld,bad",
+           (long long)(now * 1000LL),
+           (long long)utc_sec(2026, 10, 31, 5, 0, 0), (long long)rise, (long long)set,
+           (long long)utc_sec(2026, 11, 1, 5, 0, 0), (long long)next_rise, (long long)(set + 86400),
+           (long long)sh1_s, (long long)sh1_e,
+           (long long)sh2_s, (long long)sh2_e,
+           (long long)night_s, (long long)night_e);
+  CHECK(yl_parse_payload(csv, now, &wx) == YL_PARSE_FULL, "rain payload parses");
+  CHECK(wx.rain_count == 3, "3 valid rain spans parsed (malformed skipped)");
+
+  int n_day = yl_ruler_rain_spans(&wx, &day_phase, 16, 183, bars, YL_MAX_RAIN_SPANS);
+  CHECK(n_day == 2, "two distinct daytime showers produce 2 bars");
+  CHECK(bars[0].x0 > 16 && bars[0].x1 > bars[0].x0, "first shower inside ruler");
+  CHECK(bars[1].x0 > bars[0].x1 + 10, "dry gap preserved between showers");
+  CHECK(bars[1].x1 < 183, "second shower ends before sunset");
+
+  // Night phase (10:15p local): only the overnight 02:00-05:00 shower maps onto the night ruler.
+  YlSolarPhase night_phase = yl_solar_phase_for(&wx, utc_sec(2026, 11, 1, 3, 15, 0), &cache);
+  CHECK(night_phase.valid && night_phase.night, "night phase valid");
+  int n_night = yl_ruler_rain_spans(&wx, &night_phase, 16, 183, bars, YL_MAX_RAIN_SPANS);
+  CHECK(n_night == 1, "one pre-dawn shower maps onto night ruler");
+  CHECK(bars[0].x0 > 16 && bars[0].x1 < 183 && bars[0].x1 > bars[0].x0, "night bar inside ruler");
+
+  // Wet all day: span extending outside [rise, set] clips cleanly to [left, right].
+  wx.rain_count = 1;
+  wx.rain_spans[0].start = rise - 3600;
+  wx.rain_spans[0].end = set + 3600;
+  int n_all = yl_ruler_rain_spans(&wx, &day_phase, 16, 183, bars, YL_MAX_RAIN_SPANS);
+  CHECK(n_all == 1 && bars[0].x0 == 16 && bars[0].x1 == 183, "all-day rain spans full ruler");
+}
+
 static void test_moon_and_formatting(void) {
   CHECK(yl_moon_phase_index(utc_sec(2000, 1, 6, 18, 14, 0)) == 0, "new moon");
   CHECK(yl_moon_phase_index(utc_sec(2000, 1, 21, 4, 40, 0)) == 4, "full moon");
@@ -482,6 +540,7 @@ int main(void) {
   test_battery();
   test_stars();
   test_payload_and_solar_phases();
+  test_rain_on_solar_ruler();
   test_moon_and_formatting();
   printf("all C core assertions passed\n");
   return 0;

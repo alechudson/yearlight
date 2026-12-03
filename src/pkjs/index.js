@@ -17,6 +17,8 @@ var IDLE_MOVE_CHECK_MS = 30 * 60 * 1000;
 var LOC_CHECK_KEY = "loc1";
 var RELAUNCH_LOC_MS = 10 * 60 * 1000;
 var SETTINGS_KEY = "cfg1";
+var RAIN_GAP_MERGE_SEC = 45 * 60;
+var MAX_RAIN_SPANS = 8;
 
 var THEMES = ["classic", "black", "white", "gray", "black-gray"];
 
@@ -45,7 +47,8 @@ function wireTemp(fahrenheit) {
 }
 
 // Flat CSV the watch can split without building JSON objects:
-// lat,lon,updatedAt,temp,code,utcOffset[,day,sunrise,sunset]... ("" = missing, "E" = error).
+// lat,lon,updatedAt,temp,code,utcOffset[,day,sunrise,sunset]...[;start-end,start-end...]
+// ("" = missing, "E" = error; optional ";" trailer holds merged wet spans in Unix seconds).
 function wirePayload(data) {
 	if (!data || data.error)
 		return "E";
@@ -59,7 +62,15 @@ function wirePayload(data) {
 	var sunset = Array.isArray(daily.sunset) ? daily.sunset : [];
 	for (var i = 0; i < time.length; i++)
 		out.push(wireNum(time[i]), wireNum(sunrise[i]), wireNum(sunset[i]));
-	return out.join(",");
+	var csv = out.join(",");
+	var rain = Array.isArray(weather.rain) ? weather.rain : [];
+	var spans = [];
+	for (var j = 0; j < rain.length && spans.length < MAX_RAIN_SPANS; j++) {
+		var span = rain[j];
+		if (Array.isArray(span) && isFinite(span[0]) && isFinite(span[1]) && span[1] > span[0])
+			spans.push(Math.round(span[0]) + "-" + Math.round(span[1]));
+	}
+	return spans.length ? csv + ";" + spans.join(",") : csv;
 }
 
 function sendToWatch(data) {
@@ -163,10 +174,56 @@ function fail(reason, lat, lon) {
 		sendToWatch({ error: 1 });
 }
 
+// Reduce Open-Meteo hourly precipitation into merged [start, end] Unix-second
+// spans. Open-Meteo hourly precipitation is the sum over the preceding hour
+// [t - step, t]. Gaps <= 45 min join so showery periods don't become a barcode.
+function extractRainSpans(hourly) {
+	if (!hourly || !Array.isArray(hourly.time) || !Array.isArray(hourly.precipitation))
+		return [];
+	var time = hourly.time;
+	var precip = hourly.precipitation;
+	var prob = Array.isArray(hourly.precipitation_probability) ? hourly.precipitation_probability : [];
+	var spans = [];
+	for (var i = 0; i < time.length; i++) {
+		var t = time[i];
+		var p = precip[i];
+		var pr = prob[i];
+		if (typeof t !== "number" || !isFinite(t) || typeof p !== "number" || !isFinite(p))
+			continue;
+		var wet = p >= 0.2 || (p > 0 && typeof pr === "number" && isFinite(pr) && pr >= 40);
+		if (!wet)
+			continue;
+		var prevT = i > 0 ? time[i - 1] : NaN;
+		var step = (isFinite(prevT) && t > prevT && t - prevT <= 7200) ? (t - prevT) : 3600;
+		var start = t - step;
+		var end = t;
+		if (spans.length && start - spans[spans.length - 1][1] <= RAIN_GAP_MERGE_SEC) {
+			if (end > spans[spans.length - 1][1])
+				spans[spans.length - 1][1] = end;
+		} else {
+			spans.push([start, end]);
+		}
+	}
+	while (spans.length > MAX_RAIN_SPANS) {
+		var bestIdx = 0;
+		var bestGap = Infinity;
+		for (var k = 0; k + 1 < spans.length; k++) {
+			var gap = spans[k + 1][0] - spans[k][1];
+			if (gap < bestGap) {
+				bestGap = gap;
+				bestIdx = k;
+			}
+		}
+		spans[bestIdx][1] = spans[bestIdx + 1][1];
+		spans.splice(bestIdx + 1, 1);
+	}
+	return spans;
+}
+
 function slimWeather(data) {
 	var current = data.current || {};
 	var daily = data.daily || {};
-	return {
+	var out = {
 		current: {
 			temperature_2m: current.temperature_2m,
 			weather_code: current.weather_code
@@ -178,6 +235,10 @@ function slimWeather(data) {
 			sunset: daily.sunset
 		}
 	};
+	var rain = extractRainSpans(data.hourly);
+	if (rain.length)
+		out.rain = rain;
+	return out;
 }
 
 function fetchWeather(lat, lon) {
@@ -191,6 +252,7 @@ function fetchWeather(lat, lon) {
 		+ "?latitude=" + lat
 		+ "&longitude=" + lon
 		+ "&current=temperature_2m,weather_code"
+		+ "&hourly=precipitation,precipitation_probability"
 		+ "&daily=sunrise,sunset"
 		+ "&timeformat=unixtime&timezone=auto"
 		+ "&temperature_unit=fahrenheit&forecast_days=2&past_days=1";

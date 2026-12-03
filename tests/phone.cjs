@@ -80,6 +80,7 @@ test('phone requests yesterday through tomorrow so a pre-dawn launch has the pre
   assert.equal(url.searchParams.get('timezone'), 'auto');
   assert.equal(url.searchParams.get('temperature_unit'), 'fahrenheit');
   assert.deepEqual(url.searchParams.get('daily').split(','), ['sunrise', 'sunset']);
+  assert.deepEqual(url.searchParams.get('hourly').split(','), ['precipitation', 'precipitation_probability']);
 });
 
 test('phone strips unused forecast fields before sending to the watch', () => {
@@ -593,4 +594,52 @@ test('pkjs samePlace wraps across the antimeridian', () => {
   const h = loadPkjs();
   assert.equal(vm.runInContext('samePlace(16.5, 179.995, 16.5, -179.995)', h.context), true);
   assert.equal(vm.runInContext('samePlace(16.5, 179.95, 16.5, -179.95)', h.context), false);
+});
+
+test('pkjs extracts merged hourly rain spans into the optional payload trailer', () => {
+  const h = loadPkjs();
+  vm.runInContext('fetchWeather(30, -97)', h.context);
+  const xhr = h.xhrs[0];
+  xhr.status = 200;
+  const base = 1793404800; // 2026-10-31 00:00:00 UTC
+  // Hourly slots are preceding-hour sums [t - 3600, t]:
+  // - base + 3600: 0.1 mm @ 10% (dry noise)
+  // - base + 7200 & base + 10800: 0.5 mm, 1.2 mm (one 2h shower: [base+3600, base+10800])
+  // - base + 14400: 0.0 mm (1h dry gap -> stays separate!)
+  // - base + 18000: 0.1 mm @ 50% (light drizzle -> wet: [base+14400, base+18000])
+  const wx = {
+    ...OPEN_METEO,
+    hourly: {
+      time: [base + 3600, base + 7200, base + 10800, base + 14400, base + 18000],
+      precipitation: [0.1, 0.5, 1.2, 0.0, 0.1],
+      precipitation_probability: [10, 80, 90, 20, 50],
+    },
+  };
+  xhr.responseText = JSON.stringify(wx);
+  xhr.onload();
+  const raw = h.sent[0].dict.PAYLOAD;
+  const [csv, rainPart] = raw.split(';');
+  assert.ok(csv.startsWith('30,-97,'));
+  assert.equal(rainPart, `${base + 3600}-${base + 10800},${base + 14400}-${base + 18000}`);
+});
+
+test('pkjs joins rain gaps <= 45 min and caps at 8 spans', () => {
+  const h = loadPkjs();
+  // 30-min sub-hourly slots with a 30-min dry gap join into one span.
+  const joined = vm.runInContext(`extractRainSpans({
+    time: [10000, 11800, 13600, 15400],
+    precipitation: [0.5, 0.0, 0.4, 0.0],
+    precipitation_probability: [80, 10, 80, 0]
+  })`, h.context);
+  assert.deepEqual(JSON.parse(JSON.stringify(joined)), [[6400, 13600]]);
+
+  // 10 distinct 1h showers separated by 1h dry gaps collapse to 8 spans.
+  const times = [];
+  const precip = [];
+  for (let i = 0; i < 20; i++) {
+    times.push(100000 + i * 3600);
+    precip.push(i % 2 === 0 ? 1.0 : 0.0);
+  }
+  const capped = vm.runInContext(`extractRainSpans(${JSON.stringify({time: times, precipitation: precip})})`, h.context);
+  assert.equal(capped.length, 8);
 });

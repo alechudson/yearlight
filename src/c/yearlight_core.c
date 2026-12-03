@@ -709,11 +709,12 @@ typedef struct {
   size_t len;
 } CsvField;
 
-static int split_csv(const char *csv, CsvField *fields, int max_fields) {
+static int split_csv_range(const char *csv, size_t len, CsvField *fields, int max_fields) {
   int count = 0;
   const char *p = csv;
+  const char *end = csv + len;
   while (count < max_fields) {
-    const char *comma = strchr(p, ',');
+    const char *comma = memchr(p, ',', (size_t)(end - p));
     if (comma) {
       fields[count].ptr = p;
       fields[count].len = (size_t)(comma - p);
@@ -721,7 +722,7 @@ static int split_csv(const char *csv, CsvField *fields, int max_fields) {
       p = comma + 1;
     } else {
       fields[count].ptr = p;
-      fields[count].len = strlen(p);
+      fields[count].len = (size_t)(end - p);
       count++;
       break;
     }
@@ -729,11 +730,40 @@ static int split_csv(const char *csv, CsvField *fields, int max_fields) {
   return count;
 }
 
+static void parse_rain_trailer(const char *s, YlPersistWx *out) {
+  if (!s || !s[0])
+    return;
+  CsvField tokens[YL_MAX_RAIN_SPANS];
+  int count = split_csv_range(s, strlen(s), tokens, YL_MAX_RAIN_SPANS);
+  for (int i = 0; i < count && out->rain_count < YL_MAX_RAIN_SPANS; i++) {
+    const char *tok = tokens[i].ptr;
+    size_t len = tokens[i].len;
+    if (len < 3)
+      continue;
+    const char *dash = memchr(tok + 1, '-', len - 1);
+    if (!dash)
+      continue;
+    size_t left_len = (size_t)(dash - tok);
+    size_t right_len = len - left_len - 1;
+    int64_t start = 0, end = 0;
+    if (!parse_i64_slice(tok, left_len, &start) ||
+        !parse_i64_slice(dash + 1, right_len, &end))
+      continue;
+    if (start > 0 && end > start) {
+      out->rain_spans[out->rain_count].start = start;
+      out->rain_spans[out->rain_count].end = end;
+      out->rain_count++;
+    }
+  }
+}
+
 YlParseResult yl_parse_payload(const char *csv, int64_t now_sec, YlPersistWx *out) {
   if (!csv || !csv[0])
     return YL_PARSE_ERROR;
+  const char *semi = strchr(csv, ';');
+  size_t main_len = semi ? (size_t)(semi - csv) : strlen(csv);
   CsvField fields[24];
-  int n = split_csv(csv, fields, 24);
+  int n = split_csv_range(csv, main_len, fields, 24);
   if (n < 2)
     return YL_PARSE_ERROR;
 
@@ -802,7 +832,44 @@ YlParseResult yl_parse_payload(const char *csv, int64_t now_sec, YlPersistWx *ou
     out->has_stamp = 0;
     out->updated_at = now_sec;
   }
+  if (semi && semi[1])
+    parse_rain_trailer(semi + 1, out);
+
   return YL_PARSE_FULL;
+}
+
+int yl_ruler_rain_spans(const YlPersistWx *wx, const YlSolarPhase *phase,
+                        int16_t left, int16_t right, YlRulerSpan *out, int max_out) {
+  if (!wx || !wx->has_weather || wx->rain_count == 0 ||
+      !phase || !phase->valid || phase->end <= phase->start ||
+      right <= left || !out || max_out <= 0)
+    return 0;
+  double phase_dur = (double)(phase->end - phase->start);
+  double span_px = (double)(right - left);
+  int count = 0;
+  for (uint8_t i = 0; i < wx->rain_count; i++) {
+    int64_t a = wx->rain_spans[i].start;
+    int64_t b = wx->rain_spans[i].end;
+    if (a < phase->start) a = phase->start;
+    if (b > phase->end) b = phase->end;
+    if (b <= a)
+      continue;
+    int16_t x0 = (int16_t)(left + (int16_t)llround((double)(a - phase->start) / phase_dur * span_px));
+    int16_t x1 = (int16_t)(left + (int16_t)llround((double)(b - phase->start) / phase_dur * span_px));
+    if (x0 < left) x0 = left;
+    if (x0 > right) x0 = right;
+    if (x1 < x0) x1 = x0;
+    if (x1 > right) x1 = right;
+    if (count > 0 && x0 <= out[count - 1].x1 + 1) {
+      if (x1 > out[count - 1].x1)
+        out[count - 1].x1 = x1;
+    } else if (count < max_out) {
+      out[count].x0 = x0;
+      out[count].x1 = x1;
+      count++;
+    }
+  }
+  return count;
 }
 
 void yl_unix_to_hms(int64_t unix_sec, int *out_hour, int *out_min) {
