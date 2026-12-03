@@ -63,6 +63,6 @@ the font files are not included here.
 
 ## Contributors
 
-- Gabriel Ganeles (`gganeles`): 1 px fixed-point globe projection, Natural Earth
-  1:50m land mask, sub-lunar Moon marker, sky battery indicator, and checksummed
-  land persistence design.
+- [Gabriel Ganeles](https://github.com/gganeles) (`@gganeles`): 1 px fixed-point
+  globe projection, Natural Earth 1:50m land mask, sub-lunar Moon marker, sky
+  battery indicator, and checksummed land persistence design (PRs #6, #8).
