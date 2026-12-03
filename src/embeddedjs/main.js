@@ -1,7 +1,7 @@
 import Poco from "commodetto/Poco";
 import Message from "pebble/message";
 import { MASK, MASK_W, MASK_H } from "worldmask";
-import { STAR_N, STAR_X, STAR_Y, STAR_SHAPE, litStarCount, isSeasonStar } from "yearstars";
+import { STAR_N, STAR_X, STAR_Y, STAR_SHAPE, litStarCount } from "yearstars";
 
 const render = new Poco(screen);
 
@@ -10,8 +10,8 @@ const render = new Poco(screen);
 const ROUND = render.width > 0 && render.width === render.height;
 let LAYOUT = ROUND ? {
 	mapW: 260, mapH: 150, globeCY: 78, globeR: 70,
-	captionY: 192, captionInset: 30,
-	rulerY: 216, solarLabelY: 221, rulerInset: 40, solarLabelInset: 56,
+	captionY: 192, captionInset: 36,
+	rulerY: 216, solarLabelY: 221, rulerInset: 56, solarLabelInset: 56,
 } : {
 	mapW: 200, mapH: 132, globeCY: 66, globeR: 64,
 	// The bottom row stays clear of the rounded screen corners the appstore's
@@ -58,9 +58,9 @@ const THEMES = [
 ];
 let theme = THEMES[0];
 
-const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
-	"Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const DAYS = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
+const MONTHS = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN",
+	"JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
 
 const state = {
 	status: "loading",
@@ -75,14 +75,16 @@ let defaultGlobe = false;
 const phone = new Message({
 	// Array order is the message key number: package.json lists PAYLOAD, CMD, THEME.
 	keys: ["PAYLOAD", "CMD", "THEME"],
-	input: 1024,
-	output: 256,
+	input: 512,
+	output: 64,
 	onReadable() {
 		const msg = this.read();
-		applyTheme(msg.get("THEME"));
 		const payload = msg.get("PAYLOAD");
-		if (payload)
-			applyPayload(payload);
+		const themeChanged = applyTheme(msg.get("THEME"), false, !!payload);
+		if (payload) {
+			if (!applyPayload(payload) && themeChanged)
+				drawScreen();
+		}
 	},
 	onWritable() {
 		phoneWritable = true;
@@ -215,9 +217,16 @@ function cacheLand(origin, lon0, sinLat0, cosLat0) {
 	landBits.fill(0);
 	for (let y = GLOBE_Y0; y < GLOBE_Y1; y += 2) {
 		const yn = (GLOBE_CY - (y + 1)) / GLOBE_R;
-		for (let x = GLOBE_X0; x < GLOBE_X1; x += 2) {
+		const yy = yn * yn;
+		if (yy > 1)
+			continue;
+		const maxDx = Math.sqrt(1 - yy) * GLOBE_R;
+		const xStart = Math.max(GLOBE_X0, Math.floor(GLOBE_CX - 1 - maxDx) & ~1);
+		const xEnd = Math.min(GLOBE_X1, (Math.ceil(GLOBE_CX - 1 + maxDx) + 2) & ~1);
+		const row = ((y - GLOBE_Y0) >> 1) * SAMPLE_W;
+		for (let x = xStart; x < xEnd; x += 2) {
 			const xn = (x + 1 - GLOBE_CX) / GLOBE_R;
-			const rr = xn * xn + yn * yn;
+			const rr = xn * xn + yy;
 			if (rr > 1)
 				continue;
 			const z = Math.sqrt(1 - rr);
@@ -225,13 +234,39 @@ function cacheLand(origin, lon0, sinLat0, cosLat0) {
 			let lon = (lon0 + Math.atan2(xn, z * cosLat0 - yn * sinLat0)) * 180 / Math.PI;
 			lon = ((lon + 180) % 360 + 360) % 360 - 180;
 			if (isLand(lon, lat)) {
-				const i = ((y - GLOBE_Y0) >> 1) * SAMPLE_W + ((x - GLOBE_X0) >> 1);
+				const i = row + ((x - GLOBE_X0) >> 1);
 				landBits[i >> 3] |= 1 << (i & 7);
 			}
 		}
 	}
 	landFor.lon = origin.lon;
 	landFor.lat = origin.lat;
+}
+
+function isSampleNight(x, c, rowBase, vx, vz, vz2) {
+	const xn = (x + 1 - GLOBE_CX) / GLOBE_R;
+	const d = rowBase - vx * xn;
+	const z2 = c - xn * xn;
+	return vz >= 0
+		? (d > 0 && vz2 * z2 < d * d ? 1 : 0)
+		: (d > 0 || (d < 0 ? vz2 * z2 > d * d : z2 > 0) ? 1 : 0);
+}
+
+function drawGlobeSpan(y, row, xFrom, xTo, night) {
+	let runX = xFrom;
+	let runLand = -1;
+	for (let x = xFrom; x < xTo; x += 2) {
+		const i = row + ((x - GLOBE_X0) >> 1);
+		const land = (landBits[i >> 3] >> (i & 7)) & 1;
+		if (land === runLand)
+			continue;
+		if (runLand >= 0)
+			render.fillRectangle(GLOBE_COLORS[night + (runLand << 1)], runX, y, x - runX, 2);
+		runX = x;
+		runLand = land;
+	}
+	if (runLand >= 0)
+		render.fillRectangle(GLOBE_COLORS[night + (runLand << 1)], runX, y, xTo - runX, 2);
 }
 
 function drawMap(sun, origin) {
@@ -243,8 +278,9 @@ function drawMap(sun, origin) {
 	const cosLon0 = Math.cos(lon0);
 	if (landFor.lon !== origin.lon || landFor.lat !== origin.lat)
 		cacheLand(origin, lon0, sinLat0, cosLat0);
-	// isNightLonLat as a dot product: the sun's direction rotated into the globe's
-	// view frame, so each sample needs no trig to find its side of the terminator.
+	// isNightLonLat as a dot product in the globe's view frame. On each scanline
+	// the terminator is a quadratic in xn (at most 2 roots), so the inner loop
+	// runs pure integer land-bit runs with zero per-pixel floating-point math.
 	const sunX = -sun.cosY * sun.cosX;
 	const sunY = -sun.cosY * sun.sinX;
 	const sunZ = -sun.sinY;
@@ -252,31 +288,72 @@ function drawMap(sun, origin) {
 	const vx = sunY * cosLon0 - sunX * sinLon0;
 	const vy = sunZ * cosLat0 - a * sinLat0;
 	const vz = a * cosLat0 + sunZ * sinLat0;
+	const vz2 = vz * vz;
+	const A = vx * vx + vz2;
 	render.fillRectangle(theme.sky, 0, 0, MAP_W, MAP_H);
 	for (let y = GLOBE_Y0; y < GLOBE_Y1; y += 2) {
-		let runX = 0;
-		let runColor = -1;
 		const yn = (GLOBE_CY - (y + 1)) / GLOBE_R;
+		const c = 1 - yn * yn;
+		if (c < 0)
+			continue;
+		const half = Math.sqrt(c);
+		const maxDx = half * GLOBE_R;
+		let xMin = Math.max(GLOBE_X0, Math.floor(GLOBE_CX - 1 - maxDx) & ~1);
+		while (xMin < GLOBE_X1) {
+			const xn = (xMin + 1 - GLOBE_CX) / GLOBE_R;
+			if (xn * xn <= c)
+				break;
+			xMin += 2;
+		}
+		let xMax = Math.min(GLOBE_X1, (Math.ceil(GLOBE_CX - 1 + maxDx) + 2) & ~1);
+		while (xMax > xMin) {
+			const xn = (xMax - 1 - GLOBE_CX) / GLOBE_R;
+			if (xn * xn <= c)
+				break;
+			xMax -= 2;
+		}
+		if (xMin >= xMax)
+			continue;
+		const rowBase = NIGHT_SIN - vy * yn;
 		const row = ((y - GLOBE_Y0) >> 1) * SAMPLE_W;
-		for (let x = GLOBE_X0; x <= GLOBE_X1; x += 2) {
-			let color = -1;
-			if (x < GLOBE_X1) {
-				const xn = (x + 1 - GLOBE_CX) / GLOBE_R;
-				const rr = xn * xn + yn * yn;
-				if (rr <= 1) {
-					const i = row + ((x - GLOBE_X0) >> 1);
-					const land = (landBits[i >> 3] >> (i & 7)) & 1;
-					const night = vx * xn + vy * yn + vz * Math.sqrt(1 - rr) < NIGHT_SIN;
-					color = (land ? 2 : 0) + (night ? 1 : 0);
+		const n0 = isSampleNight(xMin, c, rowBase, vx, vz, vz2);
+		let c0 = xMax;
+		let c1 = xMax;
+		if (A > 0) {
+			const D = A * c - rowBase * rowBase;
+			if (D >= 0) {
+				const B = rowBase * vx;
+				const s = Math.abs(vz) * Math.sqrt(D);
+				let nCur = n0;
+				let prev = xMin;
+				for (let k = 0; k < (s > 0 ? 2 : 1); k++) {
+					const r = (k === 0 ? B - s : B + s) / A;
+					if (r < -half || r > half)
+						continue;
+					const rhs = rowBase - vx * r;
+					if (vz !== 0 && (vz > 0 ? rhs < -1e-12 : rhs > 1e-12))
+						continue;
+					const rx = Math.floor(GLOBE_CX - 1 + r * GLOBE_R) & ~1;
+					let p = Math.max(prev, rx - 2);
+					const hi = Math.min(xMax, rx + 6);
+					while (p < hi && isSampleNight(p, c, rowBase, vx, vz, vz2) === nCur)
+						p += 2;
+					if (p < hi && p > prev) {
+						if (c0 === xMax)
+							c0 = p;
+						else
+							c1 = p;
+						nCur = 1 - nCur;
+						prev = p;
+					}
 				}
 			}
-			if (color === runColor)
-				continue;
-			if (runColor >= 0)
-				render.fillRectangle(GLOBE_COLORS[runColor], runX, y, x - runX, 2);
-			runX = x;
-			runColor = color;
 		}
+		drawGlobeSpan(y, row, xMin, c0, n0);
+		if (c0 < xMax)
+			drawGlobeSpan(y, row, c0, c1, 1 - n0);
+		if (c1 < xMax)
+			drawGlobeSpan(y, row, c1, xMax, n0);
 	}
 }
 
@@ -379,39 +456,59 @@ if (ROUND) {
 	}
 }
 
-function drawYearStars(now) {
-	const n = litStarCount(now);
-	const year = now.getFullYear();
-	for (let i = 0; i < STAR_N; i++) {
-		const season = isSeasonStar(i, year);
-		if (i >= n && !season)
-			continue;
-		const color = season ? theme.season : theme.star;
-		const x = STAR_X[i];
-		const y = STAR_Y[i];
-		const shape = STAR_SHAPE[i];
-		if (shape === 0)
-			render.fillRectangle(color, x, y, 1, 1);
-		else if (shape === 1)
-			render.fillRectangle(color, x, y, 2, 1);
-		else if (shape === 2) {
-			render.fillRectangle(color, x - 1, y, 3, 1);
-			render.fillRectangle(color, x, y - 1, 1, 3);
-		} else
-			render.fillRectangle(color, x - 1, y - 1, 3, 3);
-	}
+function drawStar(i, color) {
+	const x = STAR_X[i];
+	const y = STAR_Y[i];
+	const shape = STAR_SHAPE[i];
+	if (shape === 0)
+		render.fillRectangle(color, x, y, 1, 1);
+	else if (shape === 1)
+		render.fillRectangle(color, x, y, 2, 1);
+	else if (shape === 2) {
+		render.fillRectangle(color, x - 1, y, 3, 1);
+		render.fillRectangle(color, x, y - 1, 1, 3);
+	} else
+		render.fillRectangle(color, x - 1, y - 1, 3, 3);
 }
 
-// 16px monochrome pictograms; no bitmap resources or per-frame allocations.
-const WEATHER_ICONS = {
-	CLEAR: [0x0180,0x0180,0x2004,0x1008,0x03c0,0x07e0,0x0ff0,0xcff3,0xcff3,0x0ff0,0x07e0,0x03c0,0x1008,0x2004,0x0180,0x0180],
-	MOON: [0x03c0,0x0780,0x0f00,0x1e00,0x1e00,0x3c00,0x3c00,0x3c00,0x3e00,0x3e00,0x1f02,0x1f86,0x0ffe,0x07fc,0x03f8,0x00e0],
-	CLOUD: [0,0,0x03c0,0x07e0,0x0ff0,0x1ff8,0x7ffc,0xfffe,0xfffe,0xfffe,0x7ffc,0,0,0,0,0],
-	FOG: [0,0x03c0,0x07e0,0x0ff0,0x3ffc,0x7ffe,0x3ffc,0,0,0x7ff8,0x7ff8,0,0x1ffe,0x1ffe,0,0],
-	RAIN: [0,0x03c0,0x07e0,0x0ff0,0x3ffc,0x7ffe,0x7ffe,0x3ffc,0,0,0x1110,0x2220,0x4440,0,0x1110,0x2220],
-	SNOW: [0,0,0x0180,0x2184,0x318c,0x1998,0x0db0,0x07e0,0x7ffe,0x07e0,0x0db0,0x1998,0x318c,0x2184,0x0180,0],
-	STORM: [0,0x03c0,0x07e0,0x0ff0,0x3ffc,0x7ffe,0x7ffe,0x3ffc,0x0300,0x0600,0x0c00,0x1f80,0x0300,0x0600,0x0c00,0x0800],
-};
+function drawYearStars(now, n = litStarCount(now)) {
+	const year = now.getFullYear();
+	const leap = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0 ? 1 : 0;
+	const s0 = 78 + leap;
+	const s1 = 171 + leap;
+	const s2 = 264 + leap;
+	const s3 = 354 + leap;
+	for (let i = 0; i < n; i++) {
+		const season = i === s0 || i === s1 || i === s2 || i === s3;
+		drawStar(i, season ? theme.season : theme.star);
+	}
+	if (s0 >= n) drawStar(s0, theme.season);
+	if (s1 >= n) drawStar(s1, theme.season);
+	if (s2 >= n) drawStar(s2, theme.season);
+	if (s3 >= n) drawStar(s3, theme.season);
+}
+
+// 16px monochrome pictograms decoded from hex into one Uint16Array (zero JS array slots).
+function hexVal(s, i) {
+	const c = s.charCodeAt(i);
+	return c < 58 ? c - 48 : c - 87;
+}
+const WEATHER_ICONS = new Uint16Array(112);
+{
+	const hex =
+		"018001802004100803c007e00ff0cff3cff30ff007e003c01008200401800180" +
+		"03c007800f001e001e003c003c003c003e003e001f021f860ffe07fc03f800e0" +
+		"0000000003c007e00ff01ff87ffcfffefffefffe7ffc00000000000000000000" +
+		"000003c007e00ff03ffc7ffe3ffc000000007ff87ff800001ffe1ffe00000000" +
+		"000003c007e00ff03ffc7ffe7ffe3ffc00000000111022204440000011102220" +
+		"0000000001802184318c19980db007e07ffe07e00db01998318c218401800000" +
+		"000003c007e00ff03ffc7ffe7ffe3ffc030006000c001f80030006000c000800";
+	for (let i = 0; i < 112; i++) {
+		const o = i << 2;
+		WEATHER_ICONS[i] = (hexVal(hex, o) << 12) | (hexVal(hex, o + 1) << 8)
+			| (hexVal(hex, o + 2) << 4) | hexVal(hex, o + 3);
+	}
+}
 
 function iconMood(now, phase) {
 	if (!state.weather)
@@ -425,10 +522,12 @@ function iconMood(now, phase) {
 }
 
 // One rectangle per horizontal run of set bits; `scale` is the pixel size.
-function drawBitRows(rows, width, x, y, scale, color) {
+function drawBitRows(rows, offset, count, width, x, y, scale, color) {
 	const top = 1 << (width - 1);
-	for (let row = 0; row < rows.length; row++) {
-		const bits = rows[row];
+	for (let row = 0; row < count; row++) {
+		const bits = rows[offset + row];
+		if (!bits)
+			continue;
 		let col = 0;
 		while (col < width) {
 			if (!(bits & (top >> col))) {
@@ -444,8 +543,18 @@ function drawBitRows(rows, width, x, y, scale, color) {
 }
 
 function drawWeatherIcon(mood, x, y, color) {
-	if (mood)
-		drawBitRows(WEATHER_ICONS[mood], 16, x, y, 1, color);
+	let off = -1;
+	switch (mood) {
+		case "CLEAR": off = 0; break;
+		case "MOON": off = 16; break;
+		case "CLOUD": off = 32; break;
+		case "FOG": off = 48; break;
+		case "RAIN": off = 64; break;
+		case "SNOW": off = 80; break;
+		case "STORM": off = 96; break;
+	}
+	if (off >= 0)
+		drawBitRows(WEATHER_ICONS, off, 16, 16, x, y, 1, color);
 }
 
 // A null offset means the watch's own time zone.
@@ -492,16 +601,28 @@ function computedSolarDays(now, lat, lon) {
 	return computedSolar.days;
 }
 
+let cachedPhaseWx = null;
+let cachedPhaseLat = NaN;
+let cachedPhaseLon = NaN;
+let cachedPhase = null;
+
 function solarPhaseFor(now) {
 	const weather = state.weather;
-	const phase = weather && solarPhaseIn(weather.solarDays, now);
-	if (phase || state.lat === null)
-		return phase || null;
-	const computed = solarPhaseIn(computedSolarDays(now, state.lat, state.lon), now);
-	// Forecast offsets are for the forecast place; otherwise show watch time.
-	if (computed)
-		computed.offset = weather ? weather.utcOffset : null;
-	return computed;
+	if (cachedPhaseWx === weather && cachedPhaseLat === state.lat && cachedPhaseLon === state.lon
+		&& cachedPhase && cachedPhase.start <= now && now < cachedPhase.end)
+		return cachedPhase;
+	let phase = weather && solarPhaseIn(weather.solarDays, now);
+	if (!phase && state.lat !== null) {
+		phase = solarPhaseIn(computedSolarDays(now, state.lat, state.lon), now);
+		// Forecast offsets are for the forecast place; otherwise show watch time.
+		if (phase)
+			phase.offset = weather ? weather.utcOffset : null;
+	}
+	cachedPhaseWx = weather;
+	cachedPhaseLat = state.lat;
+	cachedPhaseLon = state.lon;
+	cachedPhase = phase || null;
+	return cachedPhase;
 }
 
 function solarPhaseIn(days, now) {
@@ -517,15 +638,19 @@ function solarPhaseIn(days, now) {
 	return null;
 }
 
+const MOON_DATA = new Uint8Array(56);
+{
+	const hex =
+		"1c22414141221c040e0f0f0f0e040c1e1f1f1f1e0c1c3e3f3f3f3e1c" +
+		"1c3e7f7f7f3e1c1c3e7e7e7e3e1c183c7c7c7c3c1810387878783810";
+	for (let i = 0; i < 56; i++)
+		MOON_DATA[i] = (hexVal(hex, i << 1) << 4) | hexVal(hex, (i << 1) + 1);
+}
 const MOON_PHASES = [
-	[0x1c, 0x22, 0x41, 0x41, 0x41, 0x22, 0x1c],
-	[0x04, 0x0e, 0x0f, 0x0f, 0x0f, 0x0e, 0x04],
-	[0x0c, 0x1e, 0x1f, 0x1f, 0x1f, 0x1e, 0x0c],
-	[0x1c, 0x3e, 0x3f, 0x3f, 0x3f, 0x3e, 0x1c],
-	[0x1c, 0x3e, 0x7f, 0x7f, 0x7f, 0x3e, 0x1c],
-	[0x1c, 0x3e, 0x7e, 0x7e, 0x7e, 0x3e, 0x1c],
-	[0x18, 0x3c, 0x7c, 0x7c, 0x7c, 0x3c, 0x18],
-	[0x10, 0x38, 0x78, 0x78, 0x78, 0x38, 0x10],
+	MOON_DATA.subarray(0, 7), MOON_DATA.subarray(7, 14),
+	MOON_DATA.subarray(14, 21), MOON_DATA.subarray(21, 28),
+	MOON_DATA.subarray(28, 35), MOON_DATA.subarray(35, 42),
+	MOON_DATA.subarray(42, 49), MOON_DATA.subarray(49, 56),
 ];
 
 function moonPhaseIndex(now) {
@@ -537,7 +662,7 @@ function moonPhaseIndex(now) {
 }
 
 function drawMoonPhase(index, x, y, color) {
-	drawBitRows(MOON_PHASES[index], 7, x, y, 2, color);
+	drawBitRows(MOON_DATA, index * 7, 7, 7, x, y, 2, color);
 }
 
 function drawSolarDot(x, y) {
@@ -546,19 +671,36 @@ function drawSolarDot(x, y) {
 	render.fillRectangle(theme.ink, x - 4, y - 3, 9, 7);
 }
 
+// Endpoint labels only change at sunrise/sunset, relocation, or 12/24h switch.
+let rNight = null, rStartMs = NaN, rEndMs = NaN, rOffset, rHour12 = null, rStartText = "", rEndText = "";
+
 function solarRuler(now, w, phase) {
 	const weather = state.weather;
-	const night = phase && phase.night;
+	const night = !!(phase && phase.night);
 	const left = SOLAR_INSET;
 	const right = w - SOLAR_INSET - 1;
 	const offset = phase && phase.offset !== undefined ? phase.offset : weather ? weather.utcOffset : 0;
+	const startMs = phase && phase.start ? phase.start.getTime() : NaN;
+	const endMs = phase && phase.end ? phase.end.getTime() : NaN;
+	const hour12 = !!watch.hour12;
+	if (rNight !== night || rOffset !== offset || rHour12 !== hour12
+		|| (rStartMs !== startMs && !(Number.isNaN(rStartMs) && Number.isNaN(startMs)))
+		|| (rEndMs !== endMs && !(Number.isNaN(rEndMs) && Number.isNaN(endMs)))) {
+		rNight = night;
+		rStartMs = startMs;
+		rEndMs = endMs;
+		rOffset = offset;
+		rHour12 = hour12;
+		rStartText = (night ? "SET " : "RISE ") + formatSolarTime(phase && phase.start, offset);
+		rEndText = (night ? "RISE " : "SET ") + formatSolarTime(phase && phase.end, offset);
+	}
 	return {
 		left,
 		right,
 		night,
 		x: phase ? left + Math.round((now - phase.start) / (phase.end - phase.start) * (right - left)) : null,
-		startText: (night ? "SET " : "RISE ") + formatSolarTime(phase && phase.start, offset),
-		endText: (night ? "RISE " : "SET ") + formatSolarTime(phase && phase.end, offset),
+		startText: rStartText,
+		endText: rEndText,
 	};
 }
 
@@ -591,7 +733,7 @@ function drawTracked(text, font, color, x, y) {
 	}
 }
 
-function drawSolarProgress(ruler, w) {
+function drawRulerBar(ruler) {
 	const { left, right, x } = ruler;
 	const y = RULER_Y;
 	render.fillRectangle(theme.ink, left, y, right - left + 1, 1);
@@ -599,6 +741,10 @@ function drawSolarProgress(ruler, w) {
 	render.fillRectangle(theme.ink, right, y - 3, 1, 7);
 	if (x !== null)
 		drawSolarDot(x, y);
+}
+
+function drawSolarProgress(ruler, w) {
+	drawRulerBar(ruler);
 	drawTracked(ruler.startText, smallFont, theme.ink, SOLAR_LABEL_INSET, SOLAR_LABEL_Y);
 	drawTracked(ruler.endText, smallFont, theme.ink,
 		w - SOLAR_LABEL_INSET - trackedWidth(ruler.endText, smallFont), SOLAR_LABEL_Y);
@@ -607,14 +753,6 @@ function drawSolarProgress(ruler, w) {
 function drawSunMark(x, y) {
 	render.fillRectangle(black, x - 4, y - 1, 9, 3);
 	render.fillRectangle(black, x - 1, y - 4, 3, 9);
-	render.fillRectangle(black, x - 3, y - 3, 1, 1);
-	render.fillRectangle(black, x + 3, y - 3, 1, 1);
-	render.fillRectangle(black, x - 3, y + 3, 1, 1);
-	render.fillRectangle(black, x + 3, y + 3, 1, 1);
-	render.fillRectangle(black, x - 2, y - 2, 1, 1);
-	render.fillRectangle(black, x + 2, y - 2, 1, 1);
-	render.fillRectangle(black, x - 2, y + 2, 1, 1);
-	render.fillRectangle(black, x + 2, y + 2, 1, 1);
 	render.fillRectangle(yellow, x - 3, y, 7, 1);
 	render.fillRectangle(yellow, x, y - 3, 1, 7);
 	render.fillRectangle(yellow, x - 1, y - 1, 3, 3);
@@ -636,12 +774,16 @@ function drawLocationPin(x, y) {
 
 // Bottom of the clock strip: the caption row starts below it.
 const CLOCK_H = CAPTION_Y - MAP_H;
+let dDayKey = -1, dDateText = "", dStars = 0, dMoonStep = -1, dMoon = 0;
+let hValid = false, hW = 0, hH = 0, hDayKey = -1, hTemp = NaN, hStale = false;
+let hInk = -1, hMood = null, hMoon = -1, hRulerX, hStartText = "", hEndText = "";
 // What the HUD below the clock last showed; minutes that only move the clock
-// push the clock strip instead of the whole HUD.
-const hudDrawn = { caption: null, ruler: null };
+// push the clock strip instead of the whole HUD, and ruler-dot moves push only
+// the clock strip plus the 9px ruler band.
+const hudDrawn = { ruler: null };
 
 function invalidateHud() {
-	hudDrawn.caption = null;
+	hValid = false;
 }
 
 function drawScreen(event) {
@@ -659,7 +801,14 @@ function drawScreen(event) {
 	const hudH = render.height - hudY;
 	const origin = viewOrigin();
 	const step = (now.getTime() / TERMINATOR_MS) | 0;
-	const stars = litStarCount(now);
+	const dayKey = now.getFullYear() * 512 + now.getMonth() * 32 + now.getDate();
+	if (dayKey !== dDayKey) {
+		dDayKey = dayKey;
+		dDateText = DAYS[now.getDay()] + " " + MONTHS[now.getMonth()] + " " + now.getDate();
+		dStars = litStarCount(now);
+	}
+	const dateStr = dDateText;
+	const stars = dStars;
 	const canShade = state.lat !== null || defaultGlobe;
 	const globeDirty = canShade && (globeDrawn.lon !== origin.lon || globeDrawn.lat !== origin.lat
 		|| globeDrawn.step !== step || globeDrawn.stars !== stars);
@@ -667,14 +816,23 @@ function drawScreen(event) {
 	const phase = solarPhaseFor(now);
 	const ruler = solarRuler(now, w, phase);
 	const mood = iconMood(now, phase);
-	const moon = moonPhaseIndex(now);
-	const dateStr = (DAYS[now.getDay()] + " " + MONTHS[now.getMonth()] + " " + now.getDate()).toUpperCase();
+	if (step !== dMoonStep) {
+		dMoonStep = step;
+		dMoon = moonPhaseIndex(now);
+	}
+	const moon = dMoon;
 	const stale = state.status === "stale";
-	const weatherStr = state.weather ? String(state.weather.temp) + "°" + (stale ? "!" : "") : "--°";
+	const temp = state.weather ? state.weather.temp : NaN;
 	const ink = stale || !state.weather ? theme.muted : theme.ink;
-	const caption = w + "x" + h + " " + dateStr + " " + weatherStr + " " + ink + " " + mood + " " + moon;
-	const rulerKey = ruler.x + " " + ruler.startText + " " + ruler.endText;
+	const hudBodyDirty = !hValid
+		|| hW !== w || hH !== h || hDayKey !== dayKey
+		|| hInk !== ink || hMood !== mood || hMoon !== moon
+		|| hStale !== stale
+		|| (hTemp !== temp && !(Number.isNaN(hTemp) && Number.isNaN(temp)))
+		|| hStartText !== ruler.startText || hEndText !== ruler.endText;
+	const dotMoved = hRulerX !== ruler.x;
 	let full = true;
+	let rulerOnly = false;
 
 	if (!canShade) {
 		render.begin();
@@ -683,7 +841,7 @@ function drawScreen(event) {
 		render.begin();
 		const sun = sunAt(now);
 		drawMap(sun, origin);
-		drawYearStars(now);
+		drawYearStars(now, stars);
 		const lat0 = origin.lat * Math.PI / 180;
 		const sinLat0 = Math.sin(lat0);
 		const cosLat0 = Math.cos(lat0);
@@ -700,11 +858,12 @@ function drawScreen(event) {
 		globeDrawn.lat = origin.lat;
 		globeDrawn.step = step;
 		globeDrawn.stars = stars;
-	} else if (caption !== hudDrawn.caption || rulerKey !== hudDrawn.ruler)
+	} else if (hudBodyDirty || (dotMoved && h < render.height))
 		render.begin(0, hudY, w, hudH);
 	else {
 		render.begin(0, hudY, w, CLOCK_H);
 		full = false;
+		rulerOnly = dotMoved;
 	}
 
 	render.fillRectangle(theme.paper, 0, hudY, w, full ? hudH : CLOCK_H);
@@ -718,17 +877,40 @@ function drawScreen(event) {
 		render.drawText(period, smallFont, theme.muted, timeX + timeW + 5, hudY + 26);
 
 	if (full) {
+		const weatherStr = state.weather ? String(temp) + "°" + (stale ? "!" : "") : "--°";
 		drawTracked(dateStr, dateFont, theme.ink, CAPTION_INSET, CAPTION_Y);
 		drawMoonPhase(moon, CAPTION_INSET + trackedWidth(dateStr, dateFont) + 8, CAPTION_Y + 3, theme.ink);
 		const weatherX = w - CAPTION_INSET - trackedWidth(weatherStr, dateFont);
 		drawTracked(weatherStr, dateFont, ink, weatherX, CAPTION_Y);
 		drawWeatherIcon(mood, weatherX - 22, CAPTION_Y + 3, ink);
 		drawSolarProgress(ruler, w);
-		hudDrawn.caption = caption;
-		hudDrawn.ruler = rulerKey;
+		hValid = true;
+		hW = w;
+		hH = h;
+		hDayKey = dayKey;
+		hTemp = temp;
+		hStale = stale;
+		hInk = ink;
+		hMood = mood;
+		hMoon = moon;
+		hRulerX = ruler.x;
+		hStartText = ruler.startText;
+		hEndText = ruler.endText;
+		hudDrawn.ruler = ruler.x + " " + ruler.startText + " " + ruler.endText;
 	}
 
 	render.end();
+
+	if (rulerOnly) {
+		// All ruler ink (line, 7px end ticks, 9px dot) lives within RULER_Y +/- 4,
+		// leaving the caption above and solar labels below untouched.
+		render.begin(0, RULER_Y - 4, w, 9);
+		render.fillRectangle(theme.paper, 0, RULER_Y - 4, w, 9);
+		drawRulerBar(ruler);
+		render.end();
+		hRulerX = ruler.x;
+		hudDrawn.ruler = ruler.x + " " + ruler.startText + " " + ruler.endText;
+	}
 }
 
 function weatherDate(seconds) {
@@ -747,8 +929,7 @@ function wireNumber(field) {
 function parseWeather(fields) {
 	const temp = wireNumber(fields[3]);
 	const code = wireNumber(fields[4]);
-	const codes = [0, 1, 2, 3, 45, 48, 51, 53, 55, 56, 57, 61, 63, 65, 66, 67, 71, 73, 75, 77, 80, 81, 82, 85, 86, 95, 96, 99];
-	if (!Number.isFinite(temp) || codes.indexOf(code) < 0)
+	if (!Number.isFinite(temp) || !moodFor(code))
 		return null;
 	// Unix timestamps remain UTC; only calendar-day matching uses the location offset.
 	const utcOffset = wireNumber(fields[5]);
@@ -793,39 +974,52 @@ function weatherFailed() {
 }
 
 function applyPayload(text) {
+	if (text === storedPayload && storedHasStamp && state.weather !== null && hValid) {
+		const nextStatus = Date.now() - state.updatedAt >= 7200000 ? "stale" : "ready";
+		if (nextStatus !== state.status) {
+			state.status = nextStatus;
+			drawScreen();
+			return true;
+		}
+		return false;
+	}
 	const fields = String(text).split(",");
 	if (fields.length < 2) {
 		weatherFailed();
-		return;
+		return true;
 	}
 	const lat = wireNumber(fields[0]);
 	const lon = wireNumber(fields[1]);
 	if (!validCoordinates(lat, lon)) {
 		weatherFailed();
-		return;
+		return true;
 	}
 	state.lat = lat;
 	state.lon = lon;
+	clearStartupTimers();
 	const parsed = parseWeather(fields);
 	if (!parsed) {
-		drawScreen();
 		weatherFailed();
-		return;
+		return true;
 	}
 	state.weather = parsed;
 	const fetchedAt = wireNumber(fields[2]);
-	state.updatedAt = Number.isFinite(fetchedAt) && fetchedAt > 0 ? fetchedAt : Date.now();
+	const hasStamp = Number.isFinite(fetchedAt) && fetchedAt > 0;
+	state.updatedAt = hasStamp ? fetchedAt : Date.now();
 	state.status = Date.now() - state.updatedAt >= 7200000 ? "stale" : "ready";
 	drawScreen();
-	storePayload(text);
+	storePayload(text, hasStamp);
+	return true;
 }
 
 // The last good payload survives relaunches, so returning to the face does not
 // wait on the phone. Storage can be missing (tests) or fail; both are harmless.
 const STORE_KEY = "wx";
 let storedPayload = null;
+let storedHasStamp = false;
 
-function storePayload(text) {
+function storePayload(text, hasStamp) {
+	storedHasStamp = !!hasStamp;
 	if (text === storedPayload)
 		return;
 	storedPayload = text;
@@ -851,20 +1045,22 @@ function restorePayload() {
 // phone connects.
 const THEME_KEY = "th";
 
-function applyTheme(index, stored) {
+function applyTheme(index, stored, deferDraw) {
 	const next = THEMES[index];
 	if (!next || next === theme)
-		return;
+		return false;
 	theme = next;
 	globeDrawn.step = -1;
 	invalidateHud();
 	if (stored)
-		return;
-	drawScreen();
+		return true;
+	if (!deferDraw)
+		drawScreen();
 	try {
 		localStorage.setItem(THEME_KEY, String(index));
 	} catch (e) {
 	}
+	return true;
 }
 
 function restoreTheme() {
@@ -884,6 +1080,20 @@ function requestRefresh() {
 	}
 }
 
+let defaultTimer = null;
+let failTimer = null;
+
+function clearStartupTimers() {
+	if (defaultTimer !== null) {
+		clearTimeout(defaultTimer);
+		defaultTimer = null;
+	}
+	if (failTimer !== null) {
+		clearTimeout(failTimer);
+		failTimer = null;
+	}
+}
+
 watch.addEventListener("minutechange", event => {
 	if (state.weather && Date.now() - state.updatedAt >= 7200000)
 		state.status = "stale";
@@ -898,13 +1108,15 @@ watch.addEventListener("hourchange", requestRefresh);
 restoreTheme();
 drawScreen();
 setTimeout(restorePayload, 0);
-setTimeout(() => {
+defaultTimer = setTimeout(() => {
+	defaultTimer = null;
 	if (state.lat === null) {
 		defaultGlobe = true;
 		drawScreen();
 	}
 }, 2000);
-setTimeout(() => {
+failTimer = setTimeout(() => {
+	failTimer = null;
 	if (state.lat === null)
 		weatherFailed();
 }, 30000);

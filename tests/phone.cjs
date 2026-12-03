@@ -161,6 +161,24 @@ test('the phone rechecks location every ten minutes while the face runs', () => 
   assert.equal(h.timers.filter(t => t.delay === 600000).length, 2, 'reschedules itself');
 });
 
+test('the ten-minute move check stays light even after the 15-minute freshness window', () => {
+  const geo = recordingGeo();
+  const twentyMinOld = {lat: 30, lon: -97, updatedAt: Date.now() - 20 * 60 * 1000,
+    weather: {current: {temperature_2m: 70, weather_code: 0}}};
+  const h = loadPkjs({store: {wx2: JSON.stringify(twentyMinOld)}, geo});
+  h.listeners.ready();
+  const xhrsBefore = h.xhrs.length;
+  const geoBefore = geo.calls.length;
+  const tick = h.timers.find(t => t.delay === 600000);
+  tick.fn();
+  assert.equal(h.xhrs.length, xhrsBefore, 'does not refetch weather while stationary');
+  assert.equal(geo.calls.length, geoBefore + 1);
+  assert.equal(geo.calls.at(-1).options.enableHighAccuracy, false);
+  geo.calls.at(-1).ok(fix(30.001, -97, 3000));
+  assert.equal(geo.calls.length, geoBefore + 1, 'does not wake GPS when still in the same place');
+  assert.equal(h.xhrs.length, xhrsBefore);
+});
+
 test('an old cached position is ignored instead of pinning the forecast', () => {
   const geo = recordingGeo();
   const h = loadPkjs({geo});
@@ -437,4 +455,43 @@ test('a settings save without a theme keeps the saved one', () => {
   h.listeners.webviewclosed({response: encodeURIComponent(JSON.stringify({units: 'C'}))});
   assert.equal(JSON.parse(h.store.get('cfg1')).theme, 'black');
   assert.equal(h.sent[0].dict.THEME, 1);
+});
+
+test('hourly refresh skips GPS when a tight network fix confirms the phone has not moved', () => {
+  const cache = {lat: 30, lon: -97, updatedAt: 1, weather: {current: {temperature_2m: 70, weather_code: 0}}};
+  const geo = recordingGeo();
+  const h = loadPkjs({store: {wx2: JSON.stringify(cache)}, geo});
+  h.listeners.appmessage({payload: {CMD: 1}});
+  assert.equal(geo.calls.length, 1);
+  assert.equal(geo.calls[0].options.enableHighAccuracy, false);
+  geo.calls[0].ok(fix(30.001, -97.001, 200));
+  assert.equal(geo.calls.length, 1, 'tight same-place network fix skips GPS');
+  const gpsTimer = h.timers.find(t => t.delay === 5000);
+  if (gpsTimer) gpsTimer.fn();
+  assert.equal(geo.calls.length, 1, '5s fallback timer does not wake GPS either');
+});
+
+test('rapid relaunches within five minutes reuse the recent location check', () => {
+  const geo = recordingGeo();
+  const store = {wx2: JSON.stringify(freshCache())};
+  const first = loadPkjs({store, geo});
+  first.listeners.ready();
+  assert.equal(geo.calls.length, 1);
+  const second = loadPkjs({store: Object.fromEntries(first.store), geo});
+  second.listeners.ready();
+  assert.equal(second.sent.length, 1, 'still replays cached payload');
+  assert.equal(geo.calls.length, 1, 'skips redundant geolocation check within 5 min');
+});
+
+test('failed AppMessage sends back off exponentially', () => {
+  const h = loadPkjs();
+  vm.runInContext('sendToWatch("a")', h.context);
+  const delays = [];
+  for (let i = 0; i < 5; i++) {
+    h.sent.at(-1).err();
+    const t = h.timers.at(-1);
+    delays.push(t.delay);
+    t.fn();
+  }
+  assert.deepEqual(delays, [2000, 4000, 8000, 16000, 32000]);
 });

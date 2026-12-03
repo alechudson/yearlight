@@ -22,9 +22,7 @@ function boot() {
 		}
 		makeColor(r, g, b) { return (r << 16) | (g << 8) | b; }
 		begin(...args) {
-			begins.length = 0;
 			begins.push(args);
-			calls.length = 0;
 		}
 		end() {}
 		fillRectangle(color, x, y, width, height) { calls.push({kind: 'rect', color, x, y, width, height}); }
@@ -51,10 +49,11 @@ function boot() {
 		vm.runInContext(source, context);
 	}
 	const evaluate = code => vm.runInContext(code, context);
+	const reset = () => { begins.length = 0; calls.length = 0; };
 	return {
-		calls, begins, events, eval: evaluate,
-		deliver(data) { context.payload = wire(data); evaluate('applyPayload(payload)'); },
-		tick(iso) { now = Date.parse(iso); events.minutechange({date: new Clock()}); },
+		calls, begins, events, eval: evaluate, reset,
+		deliver(data) { reset(); context.payload = wire(data); evaluate('applyPayload(payload)'); },
+		tick(iso) { reset(); now = Date.parse(iso); events.minutechange({date: new Clock()}); },
 		texts() { return calls.filter(c => c.kind === 'text').map(c => c.text); },
 		globeRects() { return calls.filter(c => c.kind === 'rect' && c.y + c.height <= 132); },
 	};
@@ -117,6 +116,7 @@ test('a new location redraws the globe on the same minute', () => {
 test('default globe survives the next minute until location arrives', () => {
 	const h = boot();
 	h.eval('defaultGlobe = true');
+	h.reset();
 	h.eval('drawScreen()');
 	assert.ok(h.globeRects().length > 10);
 	h.tick('2026-09-09T18:01:00Z');
@@ -124,23 +124,23 @@ test('default globe survives the next minute until location arrives', () => {
 	assert.equal(h.globeRects().length, 0);
 });
 
-test('the whole HUD redraws when the sun marker moves or the caption changes', () => {
+test('sun marker moves update only the 9px ruler strip; caption changes redraw the full HUD', () => {
 	const h = boot();
 	h.deliver(forecast());
 	h.tick('2026-09-09T18:01:00Z');
 	const dot = () => h.eval('hudDrawn.ruler');
 	const before = dot();
 	let minute = 2;
-	for (; minute < 10 && h.begins[0].length === 4 && h.begins[0][3] === 42; minute++)
+	for (; minute < 10 && h.begins.length === 1 && h.begins[0][3] === 42; minute++)
 		h.tick(`2026-09-09T18:0${minute}:00Z`);
 	assert.ok(minute < 10, 'the marker moves within a few minutes');
-	assert.deepEqual(h.begins[0], [0, 132, 200, 96]);
+	assert.deepEqual(h.begins, [[0, 132, 200, 42], [0, 196, 200, 9]]);
 	assert.notEqual(dot(), before);
-	assert.ok(h.texts().some(t => /^RISE /.test(t)));
+	assert.equal(h.texts().length, 1, 'caption and solar labels are not redrawn');
 	const data = forecast();
 	data.weather.current.temperature_2m = 60;
 	h.deliver(data);
-	assert.deepEqual(h.begins[0], [0, 132, 200, 96]);
+	assert.deepEqual(h.begins, [[0, 132, 200, 96]]);
 	assert.ok(h.texts().includes('60°'));
 });
 
@@ -148,6 +148,7 @@ test('a quick view still clears the caption and ruler rows it covers', () => {
 	const h = boot();
 	h.deliver(forecast());
 	h.eval('render.unobstructed = {width: 200, height: 177}');
+	h.reset();
 	h.events.resize({});
 	const covered = c => c.kind === 'rect' && c.color === 0xffffff && c.y <= 174 && c.y + c.height >= 228;
 	assert.ok(h.calls.some(covered), 'globe redraw clears to the screen bottom');

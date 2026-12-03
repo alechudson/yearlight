@@ -1,24 +1,24 @@
 {
   "files": {
-    "mainBytes": 17368,
+    "mainBytes": 32996,
     "worldmaskBytes": 5426,
     "yearstarsBytes": 3771
   },
   "pools": {
-    "stack": 6144,
-    "slot": 24576,
-    "chunk": 24576
+    "stack": 8192,
+    "slot": 36864,
+    "chunk": 22528
   },
   "appMessage": {
-    "input": 1024,
-    "output": 256
+    "input": 512,
+    "output": 64
   },
   "liveData": {
     "maskBytes": 2500,
     "starBytes": 1095,
-    "weatherIconNumbers": 112,
-    "moonPhaseNumbers": 56,
+    "weatherIconNumbers": 14,
+    "moonPhaseNumbers": 23,
     "fonts": 3
   },
-  "reservedNative": 56576
+  "reservedNative": 68160
 }

@@ -209,3 +209,23 @@ test('a theme from the phone is applied, stored once, and restored on relaunch',
   const again=boot(store);
   assert.equal(again.eval('theme===THEMES[3]'),true);
 });
+
+test('restoring payload cancels startup fallback timers and skips identical replay redraws',async()=>{
+  const store=new Map();
+  const h=boot(store);
+  const stamped=wx();
+  stamped.updatedAt=Date.UTC(2026,8,9,11,55);
+  h.deliver(stamped);
+  assert.equal(h.timers.size,1,'2s and 30s fallback timers cleared (only restorePayload t=0 left)');
+  const again=boot(store);
+  await again.advance(0);
+  assert.equal(again.timers.size,0,'all startup timers cleared after restore');
+  const textsBefore=again.texts.length;
+  const payload=store.get('wx');
+  const send=dict=>{const m=again.messages[0]; m._msg={get(k){return dict[k];}}; m.options.onReadable.call(m);};
+  send({THEME:0, PAYLOAD:payload});
+  assert.equal(again.texts.length,textsBefore,'identical relaunch replay does not redraw');
+  send({THEME:2, PAYLOAD:payload});
+  assert.equal(again.eval('theme===THEMES[2]'),true);
+  assert.ok(again.texts.length>textsBefore,'theme change with cached payload still draws once');
+});

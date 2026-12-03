@@ -1,11 +1,14 @@
 var sendTries = 0;
 var lastPayload = null;
+var lastTheme = -1;
 var sending = false;
 var delivered = false;
 var wxGen = 0;
 var CACHE_KEY = "wx2";
 var CACHE_FRESH_MS = 15 * 60 * 1000;
 var MOVE_CHECK_MS = 10 * 60 * 1000;
+var LOC_CHECK_KEY = "loc1";
+var RELAUNCH_LOC_MS = 5 * 60 * 1000;
 var SETTINGS_KEY = "cfg1";
 
 var THEMES = ["classic", "black", "white", "gray", "black-gray"];
@@ -53,29 +56,35 @@ function wirePayload(data) {
 }
 
 function sendToWatch(data) {
-	var payload = typeof data === "string" ? data : wirePayload(data);
-	if (payload !== lastPayload)
+	var payload = data === null ? null : typeof data === "string" ? data : wirePayload(data);
+	var themeIndex = THEMES.indexOf(readSettings().theme);
+	if (payload !== lastPayload || themeIndex !== lastTheme)
 		sendTries = 0;
 	lastPayload = payload;
+	lastTheme = themeIndex;
 	if (sending)
 		return;
 	sending = true;
 	sendTries += 1;
 	var outgoing = lastPayload;
+	var outgoingTheme = lastTheme;
+	var msg = { THEME: outgoingTheme };
+	if (outgoing !== null)
+		msg.PAYLOAD = outgoing;
 	// The theme rides along with every payload, so it reaches the watch with the
-	// same retries and needs no message of its own.
-	Pebble.sendAppMessage({ PAYLOAD: outgoing, THEME: THEMES.indexOf(readSettings().theme) }, function () {
+	// same retries and needs no message of its own (or goes alone before any payload).
+	Pebble.sendAppMessage(msg, function () {
 		sending = false;
 		sendTries = 0;
-		if (outgoing !== "E")
+		if (outgoing !== null && outgoing !== "E")
 			delivered = true;
-		if (lastPayload !== outgoing)
+		if (lastPayload !== outgoing || lastTheme !== outgoingTheme)
 			sendToWatch(lastPayload);
 	}, function () {
 		sending = false;
 		console.log("pkjs send fail " + sendTries);
 		if (sendTries < 6)
-			setTimeout(function () { sendToWatch(lastPayload); }, 2000);
+			setTimeout(function () { sendToWatch(lastPayload); }, 2000 * (1 << (sendTries - 1)));
 	});
 }
 
@@ -98,6 +107,21 @@ function writeCache(data) {
 
 function cacheFresh(cache) {
 	return cache && isFinite(cache.updatedAt) && Date.now() - cache.updatedAt < CACHE_FRESH_MS;
+}
+
+function readLastCheck() {
+	try {
+		var t = Number(localStorage.getItem(LOC_CHECK_KEY));
+		return isFinite(t) ? t : 0;
+	} catch (e) {
+		return 0;
+	}
+}
+
+function writeLastCheck(t) {
+	try {
+		localStorage.setItem(LOC_CHECK_KEY, String(t));
+	} catch (e) {}
 }
 
 // With a location but no forecast, the watch can still work out sunrise and
@@ -219,7 +243,8 @@ function ipLocate() {
 
 // About 2 km. Inside this box a new fix would not change the forecast grid.
 function samePlace(aLat, aLon, bLat, bLon) {
-	return Math.abs(aLat - bLat) < 0.02 && Math.abs(aLon - bLon) < 0.02;
+	var dLon = ((aLon - bLon) % 360 + 540) % 360 - 180;
+	return Math.abs(aLat - bLat) < 0.02 && Math.abs(dLon) < 0.02;
 }
 
 // Some phones ignore maximumAge and hand back an old position with a tight
@@ -288,7 +313,10 @@ function locateThenWeather(light) {
 			var fix = readFix(pos, maxAge);
 			console.log("pkjs " + (high ? "gps " : "net ")
 				+ (fix ? fix.lat + "," + fix.lon + " ±" + Math.round(fix.accuracy) : "bad"));
-			if (!high && (!light || (fix && !samePlace(cache.lat, cache.lon, fix.lat, fix.lon))))
+			var settled = cache && fix && fix.accuracy <= 1500 && samePlace(cache.lat, cache.lon, fix.lat, fix.lon);
+			if (settled)
+				fineStarted = true;
+			if (!high && !settled && (!light || (fix && !samePlace(cache.lat, cache.lon, fix.lat, fix.lon))))
 				startFine();
 			note(fix);
 		}, function (err) {
@@ -311,6 +339,7 @@ function locateThenWeather(light) {
 		giveUp();
 		return;
 	}
+	writeLastCheck(Date.now());
 	light = light && !!cache;
 	ask(false, 5000, light ? 120000 : 60000);
 	if (light)
@@ -334,10 +363,11 @@ function refresh() {
 	locateThenWeather(false);
 }
 
-// The watch only asks hourly, so follow a drive from the phone side too.
+// The watch asks hourly for weather; the phone only takes a cheap network fix
+// in between so a stationary phone does not wake GPS or refetch every 20 minutes.
 function scheduleMoveCheck() {
 	setTimeout(function () {
-		refresh();
+		locateThenWeather(true);
 		scheduleMoveCheck();
 	}, MOVE_CHECK_MS);
 }
@@ -347,7 +377,8 @@ Pebble.addEventListener("ready", function () {
 	var cache = readCache();
 	if (cache)
 		sendToWatch(cache);
-	refresh();
+	if (!cacheFresh(cache) || Date.now() - readLastCheck() >= RELAUNCH_LOC_MS)
+		refresh();
 	scheduleMoveCheck();
 });
 
@@ -407,6 +438,6 @@ Pebble.addEventListener("webviewclosed", function (e) {
 	var cache = readCache();
 	if (cache)
 		sendToWatch(cache);
-	else if (lastPayload !== null)
+	else
 		sendToWatch(lastPayload);
 });

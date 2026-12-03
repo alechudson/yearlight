@@ -8,18 +8,18 @@ int main(void) {
   // Built with `pebble build --debug`: enable the xsbug JavaScript debugger.
   ModdableCreationRecord cr = {
     .recordSize = sizeof(cr),
-    .stack = 6144,
-    .slot = 28672, // Launch peaks between 25600 and 26624 (emulator, 1.0.9).
-    .chunk = 22528, // Runs at 18432; all three pools must be explicit. Same 50 KB total as 26624/24576.
+    .stack = 8192,
+    .slot = 36864, // SDK 4.44 base runtime + watchface launch needs >28 KB slots.
+    .chunk = 22528, // Runs at ~17.7 KB; all three pools must be explicit.
     .flags = kModdableCreationFlagDebug,
   };
   moddable_createMachine(&cr);
 #else
   ModdableCreationRecord cr = {
     .recordSize = sizeof(cr),
-    .stack = 6144,
-    .slot = 28672, // Launch peaks between 25600 and 26624 (emulator, 1.0.9).
-    .chunk = 22528, // Runs at 18432; all three pools must be explicit. Same 50 KB total as 26624/24576.
+    .stack = 8192,
+    .slot = 36864, // SDK 4.44 base runtime + watchface launch needs >28 KB slots.
+    .chunk = 22528, // Runs at ~17.7 KB; all three pools must be explicit.
     .flags = 0,
   };
   moddable_createMachine(&cr);

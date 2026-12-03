@@ -14,7 +14,7 @@ function countHexArrayNumbers(src) {
 }
 
 const iconBlock = main.slice(main.indexOf('const WEATHER_ICONS'), main.indexOf('function drawWeatherIcon'));
-const moonBlock = main.slice(main.indexOf('const MOON_PHASES'), main.indexOf('function moonPhaseIndex'));
+const moonBlock = main.slice(main.indexOf('const MOON_DATA'), main.indexOf('function moonPhaseIndex'));
 const report = {
 	files: {
 		mainBytes: main.length,

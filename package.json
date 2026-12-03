@@ -2,7 +2,7 @@
   "name": "yearlight",
   "author": "Alec Hudson",
   "license": "MIT",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "keywords": [
     "pebble-app"
   ],
@@ -26,6 +26,18 @@
     "capabilities": [
       "location",
       "configurable"
+    ],
+    "usesPermissions": [
+      "Location",
+      {
+        "name": "Internet",
+        "parameters": {
+          "domains": [
+            "api.open-meteo.com",
+            "get.geojs.io"
+          ]
+        }
+      }
     ],
     "messageKeys": [
     "PAYLOAD",

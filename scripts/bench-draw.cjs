@@ -22,6 +22,7 @@ function boot(source) {
 		min: Math.min,
 		round: Math.round,
 		floor: Math.floor,
+		ceil: Math.ceil,
 		abs: Math.abs,
 		asin(x) { stats.asin++; return Math.asin(x); },
 		atan2(y, x) { stats.atan2++; return Math.atan2(y, x); },
@@ -36,6 +37,8 @@ function boot(source) {
 	class Poco {
 		constructor() {
 			this.Font = class { constructor(name, size) { this.name = name; this.size = size; } };
+			this.width = 200;
+			this.height = 228;
 			this.unobstructed = {width: 200, height: 228};
 		}
 		makeColor(r, g, b) { return (r << 16) | (g << 8) | b; }
@@ -58,7 +61,7 @@ function boot(source) {
 	}
 	class Message { constructor() {} }
 	const context = vm.createContext({
-		Poco, Message, screen: {}, Date: Clock, Math: math, Number, String, Array, Map, Uint8Array, JSON, console: {log() {}},
+		Poco, Message, screen: {}, Date: Clock, Math: math, Number, String, Array, Map, Uint8Array, Uint16Array, JSON, console: {log() {}},
 		watch: {hour12: false, addEventListener(name, fn) { events[name] = fn; }},
 		setTimeout() {}, clearTimeout() {},
 	});
