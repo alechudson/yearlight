@@ -559,7 +559,8 @@ test('move-check timer backs off to 30m when stationary or overnight and drops t
     static now() { return new Date(2026, 8, 9, h, 0, 0).getTime(); }
   };
   const geo = recordingGeo();
-  const day = loadPkjs({store: {wx2: JSON.stringify(freshCache())}, geo, Date: makeDate(14)});
+  const dayDate = makeDate(14);
+  const day = loadPkjs({store: {wx2: JSON.stringify({...freshCache(), updatedAt: dayDate.now()})}, geo, Date: dayDate});
   day.listeners.ready();
   assert.equal(day.timers.at(-1).delay, 20 * 60 * 1000, 'daytime base interval is 20m');
   geo.calls.at(-1).ok(fix(30.001, -97, 100)); // stillChecks = 1
@@ -572,7 +573,8 @@ test('move-check timer backs off to 30m when stationary or overnight and drops t
   day.timers.at(-1).fn();
   assert.equal(day.timers.at(-1).delay, 10 * 60 * 1000, 'tracks every 10m while moving');
 
-  const night = loadPkjs({store: {wx2: JSON.stringify(freshCache())}, geo: recordingGeo(), Date: makeDate(2)});
+  const nightDate = makeDate(2);
+  const night = loadPkjs({store: {wx2: JSON.stringify({...freshCache(), updatedAt: nightDate.now()})}, geo: recordingGeo(), Date: nightDate});
   night.listeners.ready();
   assert.equal(night.timers.at(-1).delay, 30 * 60 * 1000, 'overnight interval is 30m');
 });
@@ -692,4 +694,162 @@ test('pkjs fixed location skips GPS and geocodes city names', () => {
   assert.equal(h.xhrs.length, 3);
   assert.equal(new URL(h.xhrs[2].url).searchParams.get('latitude'), '64.1466');
   assert.equal(JSON.parse(h.store.get('cfg1')).loc.label, 'Reykjavik, IS');
+});
+
+test('pkjs rejects empty/null/out-of-range IP geolocation instead of teleporting to (0,0)', () => {
+  for (const body of [
+    JSON.stringify({latitude: '', longitude: ''}),
+    JSON.stringify({latitude: null, longitude: null}),
+    JSON.stringify({latitude: '95', longitude: '0'}),
+    JSON.stringify({latitude: '0', longitude: '185'}),
+  ]) {
+    const h = loadPkjs();
+    h.listeners.ready();
+    h.xhrs[0].status = 200;
+    h.xhrs[0].responseText = body;
+    h.xhrs[0].onload();
+    assert.equal(h.xhrs.length, 1, 'must not fetch weather for invalid IP coords');
+    assert.equal(h.sent[0].dict.PAYLOAD, 'E');
+  }
+});
+
+test('pkjs ignores corrupted localStorage cache and settings with null or out-of-range coords', () => {
+  const h = loadPkjs({
+    store: {
+      wx2: JSON.stringify({lat: null, lon: null, updatedAt: Date.now(), weather: {current: {temperature_2m: 70, weather_code: 0}}}),
+      cfg1: JSON.stringify({units: 'F', loc: {lat: null, lon: 0, label: 'bogus'}}),
+    },
+  });
+  assert.equal(vm.runInContext('readCache()', h.context), null);
+  assert.equal(vm.runInContext('readSettings().loc', h.context), null);
+});
+
+test('pkjs refuses malformed HTTP 200 Open-Meteo responses without poisoning cached weather', () => {
+  const orig = JSON.stringify(freshCache());
+  const h = loadPkjs({store: {wx2: orig}});
+  vm.runInContext('fetchWeather(30, -97)', h.context);
+  h.xhrs[0].status = 200;
+  h.xhrs[0].responseText = JSON.stringify({error: true, reason: 'Daily API request limit exceeded'});
+  h.xhrs[0].onload();
+  assert.equal(h.store.get('wx2'), orig, 'error body must not overwrite valid cache');
+
+  vm.runInContext('fetchWeather(30, -97)', h.context);
+  h.xhrs[1].status = 200;
+  h.xhrs[1].responseText = JSON.stringify({current: {temperature_2m: null, weather_code: null}});
+  h.xhrs[1].onload();
+  assert.equal(h.store.get('wx2'), orig, 'null weather fields must not overwrite valid cache');
+});
+
+test('pkjs clears stale AppMessage retry timer once a newer send succeeds', () => {
+  const h = loadPkjs();
+  vm.runInContext('sendToWatch("a")', h.context);
+  h.sent[0].err();
+  const retry = h.timers.at(-1);
+  assert.equal(retry.delay, 2000);
+  assert.equal(retry.cleared, false);
+  // Before retry fires, a newer payload sends and succeeds.
+  vm.runInContext('sendToWatch("b")', h.context);
+  assert.equal(retry.cleared, true, 'old retry timer cancelled when newer send starts');
+  h.sent[1].ok();
+  assert.equal(h.sent.length, 2);
+});
+
+test('pkjs in-flight GPS fix cannot overwrite a newly configured fixed location', () => {
+  const geo = recordingGeo();
+  const h = loadPkjs({geo});
+  h.listeners.ready();
+  assert.equal(geo.calls.length, 1);
+  // User sets fixed Tokyo coordinates while Auto GPS is still pending.
+  h.listeners.webviewclosed({response: encodeURIComponent(JSON.stringify({
+    units: 'F', theme: 'classic', locQuery: '35.68, 139.65',
+  }))});
+  assert.equal(h.xhrs.length, 1);
+  assert.equal(new URL(h.xhrs[0].url).searchParams.get('latitude'), '35.68');
+  // Now the old Auto GPS resolves with Austin -> must be ignored!
+  geo.calls[0].ok(fix(30.26, -97.74, 15));
+  assert.equal(h.xhrs.length, 1, 'stale GPS fix must not clobber fixed location');
+});
+
+test('pkjs geocode protects against stale responses and preserves concurrent settings edits', () => {
+  const h = loadPkjs();
+  // 1) User submits London, then immediately submits Tokyo before London returns.
+  h.listeners.webviewclosed({response: encodeURIComponent(JSON.stringify({
+    units: 'F', theme: 'classic', locQuery: 'London',
+  }))});
+  h.listeners.webviewclosed({response: encodeURIComponent(JSON.stringify({
+    units: 'C', theme: 'black', locQuery: 'Tokyo',
+  }))});
+  assert.equal(h.xhrs.length, 2);
+  // Tokyo resolves first:
+  h.xhrs[1].status = 200;
+  h.xhrs[1].responseText = JSON.stringify({results: [{name: 'Tokyo', country_code: 'JP', latitude: 35.68, longitude: 139.65}]});
+  h.xhrs[1].onload();
+  // Stale London resolves late -> must be ignored!
+  h.xhrs[0].status = 200;
+  h.xhrs[0].responseText = JSON.stringify({results: [{name: 'London', country_code: 'GB', latitude: 51.51, longitude: -0.13}]});
+  h.xhrs[0].onload();
+  const saved = JSON.parse(h.store.get('cfg1'));
+  assert.equal(saved.loc.label, 'Tokyo, JP');
+  assert.equal(saved.units, 'C');
+  assert.equal(saved.theme, 'black');
+  assert.equal(h.xhrs.length, 3, 'only Tokyo weather fetched');
+  assert.equal(new URL(h.xhrs[2].url).searchParams.get('latitude'), '35.68');
+
+  // 2) Concurrent settings edit (no locQuery) while geocode is in flight is preserved.
+  const h2 = loadPkjs();
+  h2.listeners.webviewclosed({response: encodeURIComponent(JSON.stringify({
+    units: 'F', theme: 'classic', locQuery: 'Reykjavik',
+  }))});
+  h2.listeners.webviewclosed({response: encodeURIComponent(JSON.stringify({
+    units: 'C', theme: 'white',
+  }))});
+  h2.xhrs[0].status = 200;
+  h2.xhrs[0].responseText = JSON.stringify({results: [{name: 'Reykjavik', country_code: 'IS', latitude: 64.15, longitude: -21.94}]});
+  h2.xhrs[0].onload();
+  const saved2 = JSON.parse(h2.store.get('cfg1'));
+  assert.equal(saved2.theme, 'white', 'concurrent theme edit preserved');
+  assert.equal(saved2.units, 'C', 'concurrent unit edit preserved');
+  assert.equal(saved2.loc.label, 'Reykjavik, IS');
+
+  // 3) Clearing fixed location back to Auto cancels in-flight geocode and triggers GPS.
+  const geo = recordingGeo();
+  const h3 = loadPkjs({geo, store: {cfg1: JSON.stringify({units: 'F', theme: 'classic', loc: {lat: 35.68, lon: 139.65, label: 'Tokyo, JP'}})}});
+  h3.listeners.webviewclosed({response: encodeURIComponent(JSON.stringify({
+    units: 'F', theme: 'classic', locQuery: '',
+  }))});
+  assert.equal(JSON.parse(h3.store.get('cfg1')).loc, null);
+  assert.equal(geo.calls.length, 1, 'clearing fixed location resumes GPS');
+});
+
+test('pkjs treats future clock-skew cache timestamps as stale and keeps worst-case payload under 512 B inbox', () => {
+  const futureCache = {...freshCache(), updatedAt: Date.now() + 3600 * 1000};
+  const h = loadPkjs({store: {wx2: JSON.stringify(futureCache)}, geo: {getCurrentPosition() {}}});
+  h.listeners.ready();
+  assert.equal(h.xhrs.length, 1, 'future updatedAt triggers refresh instead of staying fresh forever');
+
+  // Worst-case wire payload: high-precision coords + 4 solar days + 8 rain spans.
+  const worst = {
+    lat: -33.8688197,
+    lon: -151.2092955,
+    updatedAt: 1793404800000,
+    weather: {
+      current: {temperature_2m: -12.4, weather_code: 99},
+      utc_offset_seconds: -36000,
+      daily: {
+        time: [1793318400, 1793404800, 1793491200, 1793577600],
+        sunrise: [1793340000, 1793426400, 1793512800, 1793599200],
+        sunset: [1793383200, 1793469600, 1793556000, 1793642400],
+      },
+      rain: [
+        [1793400000, 1793403600], [1793407200, 1793410800],
+        [1793414400, 1793418000], [1793421600, 1793425200],
+        [1793428800, 1793432400], [1793436000, 1793439600],
+        [1793443200, 1793446800], [1793450400, 1793454000],
+      ],
+    },
+  };
+  const wire = vm.runInContext(`wirePayload(${JSON.stringify(worst)})`, h.context);
+  // Pebble dict overhead for 3 keys (THEME int32, FLAGS int32, PAYLOAD cstring): 1 + 3*8 + 4 + 4 + len + 1.
+  const dictBytes = 1 + 24 + 4 + 4 + Buffer.byteLength(wire, 'utf8') + 1;
+  assert.ok(dictBytes < 460, `worst-case AppMessage (${dictBytes} B) fits comfortably inside 512 B inbox`);
 });

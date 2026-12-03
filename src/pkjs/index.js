@@ -3,9 +3,13 @@ var lastPayload = null;
 var lastTheme = -1;
 var lastFlags = -1;
 var sending = false;
+var retryTimer = null;
 var delivered = false;
 var wxGen = 0;
+var locGen = 0;
+var geocodeGen = 0;
 var activeWxXhr = null;
+var activeGeocodeXhr = null;
 var stillChecks = 0;
 var moving = false;
 var CACHE_KEY = "wx2";
@@ -24,15 +28,23 @@ var MAX_RAIN_SPANS = 8;
 var THEMES = ["classic", "black", "white", "gray", "black-gray"];
 var BATTERY_MODES = ["always", "low", "off"];
 
+function isNum(v) {
+	return typeof v === "number" && isFinite(v);
+}
+
+function validLatLon(lat, lon) {
+	return isNum(lat) && isNum(lon) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180;
+}
+
 function parseFixedCoords(text) {
 	if (typeof text !== "string")
 		return null;
-	var m = text.trim().match(/^(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)$/);
+	var m = text.trim().match(/^([+-]?\d+(?:\.\d+)?)\s*,\s*([+-]?\d+(?:\.\d+)?)$/);
 	if (!m)
 		return null;
 	var lat = Number(m[1]);
 	var lon = Number(m[2]);
-	if (!isFinite(lat) || !isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180)
+	if (!validLatLon(lat, lon))
 		return null;
 	return { lat: lat, lon: lon, label: lat.toFixed(2) + ", " + lon.toFixed(2) };
 }
@@ -40,8 +52,7 @@ function parseFixedCoords(text) {
 function readSettings() {
 	try {
 		var saved = JSON.parse(localStorage.getItem(SETTINGS_KEY));
-		var loc = saved && saved.loc && isFinite(saved.loc.lat) && isFinite(saved.loc.lon) &&
-			Math.abs(saved.loc.lat) <= 90 && Math.abs(saved.loc.lon) <= 180
+		var loc = saved && saved.loc && validLatLon(saved.loc.lat, saved.loc.lon)
 			? { lat: saved.loc.lat, lon: saved.loc.lon, label: typeof saved.loc.label === "string" ? saved.loc.label : "" }
 			: null;
 		return {
@@ -102,7 +113,7 @@ function wirePayload(data) {
 	var spans = [];
 	for (var j = 0; j < rain.length && spans.length < MAX_RAIN_SPANS; j++) {
 		var span = rain[j];
-		if (Array.isArray(span) && isFinite(span[0]) && isFinite(span[1]) && span[1] > span[0])
+		if (Array.isArray(span) && isNum(span[0]) && isNum(span[1]) && span[1] > span[0])
 			spans.push(Math.round(span[0]) + "-" + Math.round(span[1]));
 	}
 	return spans.length ? csv + ";" + spans.join(",") : csv;
@@ -118,6 +129,7 @@ function sendToWatch(data) {
 	lastPayload = payload;
 	lastTheme = themeIndex;
 	lastFlags = flags;
+	retryTimer = clearTimer(retryTimer);
 	if (sending)
 		return;
 	sending = true;
@@ -132,6 +144,7 @@ function sendToWatch(data) {
 	Pebble.sendAppMessage(msg, function () {
 		sending = false;
 		sendTries = 0;
+		retryTimer = clearTimer(retryTimer);
 		if (outgoing !== null && outgoing !== "E")
 			delivered = true;
 		if (outgoing !== "E")
@@ -141,15 +154,20 @@ function sendToWatch(data) {
 	}, function () {
 		sending = false;
 		console.log("pkjs send fail " + sendTries);
-		if (sendTries < 6)
-			setTimeout(function () { sendToWatch(lastPayload); }, 2000 * (1 << (sendTries - 1)));
+		if (sendTries < 6) {
+			retryTimer = clearTimer(retryTimer);
+			retryTimer = setTimeout(function () {
+				retryTimer = null;
+				sendToWatch(lastPayload);
+			}, 2000 * (1 << (sendTries - 1)));
+		}
 	});
 }
 
 function readCache() {
 	try {
 		var data = JSON.parse(localStorage.getItem(CACHE_KEY));
-		if (!data || !isFinite(data.lat) || !isFinite(data.lon) || !data.weather)
+		if (!data || !validLatLon(data.lat, data.lon) || !data.weather)
 			return null;
 		return data;
 	} catch (e) {
@@ -165,7 +183,10 @@ function writeCache(data) {
 
 function cacheFresh(cache, windowMs) {
 	var limit = windowMs === undefined ? CACHE_FRESH_MS : windowMs;
-	return cache && isFinite(cache.updatedAt) && Date.now() - cache.updatedAt < limit;
+	if (!cache || !isNum(cache.updatedAt))
+		return false;
+	var age = Date.now() - cache.updatedAt;
+	return age >= 0 && age < limit;
 }
 
 function readAck() {
@@ -210,7 +231,7 @@ function fail(reason, lat, lon) {
 	console.log("pkjs fail " + reason);
 	if (delivered)
 		return;
-	if (isFinite(lat) && isFinite(lon))
+	if (validLatLon(lat, lon))
 		sendToWatch(lat + "," + lon);
 	else
 		sendToWatch({ error: 1 });
@@ -230,15 +251,17 @@ function extractRainSpans(hourly) {
 		var t = time[i];
 		var p = precip[i];
 		var pr = prob[i];
-		if (typeof t !== "number" || !isFinite(t) || typeof p !== "number" || !isFinite(p))
+		if (!isNum(t) || !isNum(p))
 			continue;
-		var wet = p >= 0.2 || (p > 0 && typeof pr === "number" && isFinite(pr) && pr >= 40);
+		var wet = p >= 0.2 || (p > 0 && isNum(pr) && pr >= 40);
 		if (!wet)
 			continue;
 		var prevT = i > 0 ? time[i - 1] : NaN;
-		var step = (isFinite(prevT) && t > prevT && t - prevT <= 7200) ? (t - prevT) : 3600;
+		var step = (isNum(prevT) && t > prevT && t - prevT <= 7200) ? (t - prevT) : 3600;
 		var start = t - step;
 		var end = t;
+		if (start <= 0 || end <= start)
+			continue;
 		if (spans.length && start - spans[spans.length - 1][1] <= RAIN_GAP_MERGE_SEC) {
 			if (end > spans[spans.length - 1][1])
 				spans[spans.length - 1][1] = end;
@@ -256,7 +279,8 @@ function extractRainSpans(hourly) {
 				bestIdx = k;
 			}
 		}
-		spans[bestIdx][1] = spans[bestIdx + 1][1];
+		if (spans[bestIdx + 1][1] > spans[bestIdx][1])
+			spans[bestIdx][1] = spans[bestIdx + 1][1];
 		spans.splice(bestIdx + 1, 1);
 	}
 	return spans;
@@ -312,11 +336,17 @@ function fetchWeather(lat, lon) {
 			return;
 		}
 		try {
+			var raw = JSON.parse(xhr.responseText);
+			if (!raw || raw.error || !raw.current ||
+					!isNum(raw.current.temperature_2m) || !isNum(raw.current.weather_code)) {
+				fail("wx invalid", lat, lon);
+				return;
+			}
 			var data = {
 				lat: lat,
 				lon: lon,
 				updatedAt: Date.now(),
-				weather: slimWeather(JSON.parse(xhr.responseText))
+				weather: slimWeather(raw)
 			};
 			writeCache(data);
 			sendToWatch(data);
@@ -357,9 +387,11 @@ function ipLocate() {
 		}
 		try {
 			var data = JSON.parse(xhr.responseText);
-			var lat = +data.latitude;
-			var lon = +data.longitude;
-			if (!isFinite(lat) || !isFinite(lon)) {
+			var rawLat = data && data.latitude;
+			var rawLon = data && data.longitude;
+			var lat = rawLat === "" || rawLat == null ? NaN : +rawLat;
+			var lon = rawLon === "" || rawLon == null ? NaN : +rawLon;
+			if (!validLatLon(lat, lon)) {
 				fail("ip json");
 				return;
 			}
@@ -405,16 +437,16 @@ function clearTimer(id) {
 // plausible millisecond timestamp is trusted; the emulator sends a wrapped one.
 function readFix(pos, maxAge) {
 	var coords = pos && pos.coords;
-	if (!coords || !isFinite(coords.latitude) || !isFinite(coords.longitude))
+	if (!coords || !validLatLon(coords.latitude, coords.longitude))
 		return null;
 	var stamp = pos.timestamp;
-	if (isFinite(stamp) && stamp > 1e12 && Date.now() - stamp > maxAge + 60000)
+	if (isNum(stamp) && stamp > 1e12 && Date.now() - stamp > maxAge + 60000)
 		return null;
 	var accuracy = coords.accuracy;
 	return {
 		lat: coords.latitude,
 		lon: coords.longitude,
-		accuracy: typeof accuracy === "number" && isFinite(accuracy) ? accuracy : 1e9
+		accuracy: isNum(accuracy) && accuracy >= 0 ? accuracy : 1e9
 	};
 }
 
@@ -423,6 +455,7 @@ function readFix(pos, maxAge) {
 // only takes the network fix, and runs GPS only when that fix clearly leaves
 // the cached place beyond its own uncertainty radius.
 function locateThenWeather(light) {
+	var myLocGen = ++locGen;
 	var fixed = readSettings().loc;
 	var cache = readCache();
 	if (fixed) {
@@ -439,8 +472,14 @@ function locateThenWeather(light) {
 	var fineTimer = null;
 	var giveUpTimer = null;
 
+	function stale() {
+		return myLocGen !== locGen || !!readSettings().loc;
+	}
+
 	function publish(fix) {
 		giveUpTimer = clearTimer(giveUpTimer);
+		if (stale())
+			return;
 		if (published && samePlace(published.lat, published.lon, fix.lat, fix.lon))
 			return;
 		if (!published && cache && samePlace(cache.lat, cache.lon, fix.lat, fix.lon)) {
@@ -457,7 +496,7 @@ function locateThenWeather(light) {
 
 	function giveUp() {
 		giveUpTimer = null;
-		if (finished || published)
+		if (finished || published || stale())
 			return;
 		finished = true;
 		if (!cache)
@@ -466,6 +505,8 @@ function locateThenWeather(light) {
 
 	function note(fix) {
 		pending--;
+		if (stale())
+			return;
 		if (fix && (!best || fix.accuracy < best.accuracy))
 			best = fix;
 		// 1500 m is already inside a forecast cell, so don't wait on GPS.
@@ -479,6 +520,10 @@ function locateThenWeather(light) {
 	function ask(high, timeout, maxAge) {
 		pending++;
 		navigator.geolocation.getCurrentPosition(function (pos) {
+			if (stale()) {
+				pending--;
+				return;
+			}
 			var fix = readFix(pos, maxAge);
 			console.log("pkjs " + (high ? "gps " : "net ")
 				+ (fix ? fix.lat + "," + fix.lon + " ±" + Math.round(fix.accuracy) : "bad"));
@@ -510,6 +555,10 @@ function locateThenWeather(light) {
 				startFine();
 			note(fix);
 		}, function (err) {
+			if (stale()) {
+				pending--;
+				return;
+			}
 			console.log("pkjs " + (high ? "gps fail " : "net fail ")
 				+ (err && err.code) + " " + (err && err.message));
 			if (!high && !light)
@@ -520,7 +569,7 @@ function locateThenWeather(light) {
 
 	function startFine() {
 		fineTimer = clearTimer(fineTimer);
-		if (fineStarted)
+		if (fineStarted || stale())
 			return;
 		fineStarted = true;
 		ask(true, 20000, 0);
@@ -631,25 +680,54 @@ function escapeHtml(text) {
 		.replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
 
-function geocodeAndFetch(query, nextSettings) {
+function cancelGeocode() {
+	geocodeGen++;
+	if (activeGeocodeXhr && typeof activeGeocodeXhr.abort === "function") {
+		try { activeGeocodeXhr.abort(); } catch (e) {}
+	}
+	activeGeocodeXhr = null;
+}
+
+function geocodeAndFetch(query) {
+	cancelGeocode();
+	var gen = geocodeGen;
 	var xhr = new XMLHttpRequest();
+	activeGeocodeXhr = xhr;
 	var url = "https://geocoding-api.open-meteo.com/v1/search?name="
 		+ encodeURIComponent(query) + "&count=1&format=json";
 	xhr.open("GET", url, true);
 	xhr.timeout = 10000;
 	xhr.onload = function () {
+		if (activeGeocodeXhr === xhr)
+			activeGeocodeXhr = null;
+		if (gen !== geocodeGen)
+			return;
 		if (xhr.status < 200 || xhr.status > 299)
 			return;
 		try {
 			var res = JSON.parse(xhr.responseText);
 			var hit = res && Array.isArray(res.results) && res.results[0];
-			if (!hit || !isFinite(hit.latitude) || !isFinite(hit.longitude))
+			if (!hit || !validLatLon(hit.latitude, hit.longitude))
 				return;
-			var label = hit.name + (hit.admin1 ? ", " + hit.admin1 : hit.country_code ? ", " + hit.country_code : "");
-			nextSettings.loc = { lat: hit.latitude, lon: hit.longitude, label: label };
-			try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(nextSettings)); } catch (e) {}
+			var label = (typeof hit.name === "string" && hit.name ? hit.name : query)
+				+ (hit.admin1 ? ", " + hit.admin1 : hit.country_code ? ", " + hit.country_code : "");
+			// Re-read current settings so concurrent edits to theme/units/flags aren't clobbered.
+			var cur = readSettings();
+			cur.loc = { lat: hit.latitude, lon: hit.longitude, label: label };
+			try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(cur)); } catch (e) {}
+			locGen++;
 			fetchWeather(hit.latitude, hit.longitude);
 		} catch (e) {}
+	};
+	xhr.onerror = function () {
+		if (activeGeocodeXhr === xhr)
+			activeGeocodeXhr = null;
+		console.log("pkjs geocode net fail");
+	};
+	xhr.ontimeout = function () {
+		if (activeGeocodeXhr === xhr)
+			activeGeocodeXhr = null;
+		console.log("pkjs geocode timeout");
 	};
 	xhr.send();
 }
@@ -763,8 +841,15 @@ Pebble.addEventListener("webviewclosed", function (e) {
 		sendToWatch(cache);
 	else
 		sendToWatch(lastPayload);
-	if (geocodeQuery)
-		geocodeAndFetch(geocodeQuery, next);
-	else if (locChanged)
-		refresh(0);
+	if (geocodeQuery) {
+		geocodeAndFetch(geocodeQuery);
+	} else {
+		if (locChanged) {
+			cancelGeocode();
+			locGen++;
+			refresh(0);
+		} else if (typeof chosen.locQuery === "string") {
+			cancelGeocode();
+		}
+	}
 });

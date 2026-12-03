@@ -24,3 +24,15 @@ test('native C core (1 px globe, 1:50m mask, terminator, land persist, moon, bat
 		fs.rmSync(bin, {force: true});
 	}
 });
+
+test('flash resource worldmask.bin matches host-test worldmask.c byte-for-byte', () => {
+	const root = path.join(__dirname, '..');
+	const binBuf = fs.readFileSync(path.join(root, 'resources/worldmask.bin'));
+	assert.equal(binBuf.length, 10000);
+	const cSrc = fs.readFileSync(path.join(root, 'src/c/worldmask.c'), 'utf8');
+	const body = cSrc.slice(cSrc.indexOf('{'), cSrc.lastIndexOf('}'));
+	const hexBytes = body.match(/0x[0-9a-fA-F]{2}/g) || [];
+	assert.equal(hexBytes.length, 10000);
+	const cBuf = Buffer.from(hexBytes.map((h) => parseInt(h, 16)));
+	assert.deepEqual(binBuf, cBuf);
+});

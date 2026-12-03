@@ -499,8 +499,11 @@ YlSolarDay yl_computed_solar_day(int32_t k, double lat, double lon) {
   sun = yl_sun_at((int64_t)llround(t));
   double lat_r = lat * YL_RAD;
   double dec_r = sun.lat * YL_RAD;
-  double cos_h = (YL_NIGHT_SIN - sin(lat_r) * sin(dec_r)) / (cos(lat_r) * cos(dec_r));
   YlSolarDay out = { k, 0, 0 };
+  double denom = cos(lat_r) * cos(dec_r);
+  if (fabs(denom) < 1e-6)
+    return out;
+  double cos_h = (YL_NIGHT_SIN - sin(lat_r) * sin(dec_r)) / denom;
   if (!(cos_h >= -1.0 && cos_h <= 1.0))
     return out;
   double half = acos(cos_h) / M_PI * 43200.0;
@@ -538,7 +541,8 @@ YlSolarPhase yl_solar_phase_in(const YlSolarDay *days, uint8_t count, int64_t no
 YlSolarPhase yl_solar_phase_for(const YlPersistWx *wx, int64_t now_sec, YlComputedSolarCache *cache) {
   YlSolarPhase phase = { false, false, 0, 0, false, 0 };
   if (wx->has_weather && wx->solar_count > 0) {
-    phase = yl_solar_phase_in(wx->solar_days, wx->solar_count, now_sec);
+    uint8_t n_days = wx->solar_count > 4 ? 4 : wx->solar_count;
+    phase = yl_solar_phase_in(wx->solar_days, n_days, now_sec);
     if (phase.valid) {
       phase.has_offset = true;
       phase.utc_offset = wx->utc_offset;
@@ -698,14 +702,23 @@ static bool parse_i64_slice(const char *s, size_t len, int64_t *out) {
   else if (s[i] == '+') { i++; }
   if (i >= len)
     return false;
+  // Avoid 64-bit runtime division (__aeabi_uldivmod) on ARM Pebble targets.
+  const uint64_t max_q = 922337203685477580ULL; // INT64_MAX / 10
+  const uint64_t max_r = neg ? 8u : 7u;
   uint64_t val = 0;
   while (i < len) {
     if (s[i] < '0' || s[i] > '9')
       return false;
-    val = val * 10 + (uint64_t)(s[i] - '0');
+    uint64_t d = (uint64_t)(s[i] - '0');
+    if (val > max_q || (val == max_q && d > max_r))
+      return false;
+    val = val * 10u + d;
     i++;
   }
-  *out = neg ? -(int64_t)val : (int64_t)val;
+  if (neg)
+    *out = (val == (uint64_t)INT64_MAX + 1u) ? INT64_MIN : -(int64_t)val;
+  else
+    *out = (int64_t)val;
   return true;
 }
 
@@ -755,11 +768,33 @@ static void parse_rain_trailer(const char *s, YlPersistWx *out) {
         !parse_i64_slice(dash + 1, right_len, &end))
       continue;
     if (start > 0 && end > start) {
-      out->rain_spans[out->rain_count].start = start;
-      out->rain_spans[out->rain_count].end = end;
+      // Insertion-sort by start time so downstream ruler merging is order-independent.
+      uint8_t pos = out->rain_count;
+      while (pos > 0 && out->rain_spans[pos - 1].start > start) {
+        out->rain_spans[pos] = out->rain_spans[pos - 1];
+        pos--;
+      }
+      out->rain_spans[pos].start = start;
+      out->rain_spans[pos].end = end;
       out->rain_count++;
     }
   }
+}
+
+bool yl_persist_wx_valid(const YlPersistWx *wx) {
+  if (!wx || wx->version != YL_PERSIST_VERSION || !wx->has_loc)
+    return false;
+  double lat = (double)wx->lat;
+  double lon = (double)wx->lon;
+  if (!isfinite(lat) || !isfinite(lon) || fabs(lat) > 90.0 || fabs(lon) > 180.0)
+    return false;
+  if (wx->solar_count > 4 || wx->rain_count > YL_MAX_RAIN_SPANS)
+    return false;
+  if (wx->utc_offset < -86400 || wx->utc_offset > 86400)
+    return false;
+  if (wx->has_weather && (wx->temp < -200 || wx->temp > 200 || !yl_valid_wmo_code(wx->code)))
+    return false;
+  return true;
 }
 
 YlParseResult yl_parse_payload(const char *csv, int64_t now_sec, YlPersistWx *out) {
@@ -792,6 +827,8 @@ YlParseResult yl_parse_payload(const char *csv, int64_t now_sec, YlPersistWx *ou
   if (!parse_double_slice(fields[3].ptr, fields[3].len, &temp_d) ||
       !parse_double_slice(fields[4].ptr, fields[4].len, &code_d))
     return YL_PARSE_LOC_ONLY;
+  if (temp_d < -200.0 || temp_d > 200.0 || code_d < 0.0 || code_d > 99.0)
+    return YL_PARSE_LOC_ONLY;
 
   int code = (int)code_d;
   if ((double)code != code_d || !yl_valid_wmo_code(code))
@@ -800,7 +837,8 @@ YlParseResult yl_parse_payload(const char *csv, int64_t now_sec, YlPersistWx *ou
   int32_t offset = 0;
   if (n >= 6) {
     int64_t off64 = 0;
-    if (parse_i64_slice(fields[5].ptr, fields[5].len, &off64))
+    if (parse_i64_slice(fields[5].ptr, fields[5].len, &off64) &&
+        off64 >= -86400 && off64 <= 86400)
       offset = (int32_t)off64;
   }
 
@@ -810,7 +848,9 @@ YlParseResult yl_parse_payload(const char *csv, int64_t now_sec, YlPersistWx *ou
     int64_t t_sec = 0;
     if (!parse_i64_slice(fields[i].ptr, fields[i].len, &t_sec))
       continue;
-    int64_t stamp = floor_div_i64(t_sec + offset, 86400);
+    // Open-Meteo daily.time is local midnight; round to nearest day so a +/-1 h
+    // DST transition between yesterday and today never shifts a day index by 1.
+    int64_t stamp = floor_div_i64(t_sec + offset + 43200, 86400);
     if (stamp < today - 1)
       continue;
     int64_t sr = 0, ss = 0;
@@ -849,10 +889,11 @@ int yl_ruler_rain_spans(const YlPersistWx *wx, const YlSolarPhase *phase,
       !phase || !phase->valid || phase->end <= phase->start ||
       right <= left || !out || max_out <= 0)
     return 0;
+  uint8_t n_rain = wx->rain_count > YL_MAX_RAIN_SPANS ? YL_MAX_RAIN_SPANS : wx->rain_count;
   double phase_dur = (double)(phase->end - phase->start);
   double span_px = (double)(right - left);
   int count = 0;
-  for (uint8_t i = 0; i < wx->rain_count; i++) {
+  for (uint8_t i = 0; i < n_rain; i++) {
     int64_t a = wx->rain_spans[i].start;
     int64_t b = wx->rain_spans[i].end;
     if (a < phase->start) a = phase->start;
@@ -865,7 +906,9 @@ int yl_ruler_rain_spans(const YlPersistWx *wx, const YlSolarPhase *phase,
     if (x0 > right) x0 = right;
     if (x1 < x0) x1 = x0;
     if (x1 > right) x1 = right;
-    if (count > 0 && x0 <= out[count - 1].x1 + 1) {
+    if (count > 0 && x0 <= out[count - 1].x1 + 1 && x1 >= out[count - 1].x0 - 1) {
+      if (x0 < out[count - 1].x0)
+        out[count - 1].x0 = x0;
       if (x1 > out[count - 1].x1)
         out[count - 1].x1 = x1;
     } else if (count < max_out) {

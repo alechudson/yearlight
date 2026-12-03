@@ -196,6 +196,7 @@ int yl_lit_star_count(int yday_0_based);
 bool yl_is_season_star(int index, int year);
 
 YlParseResult yl_parse_payload(const char *csv, int64_t now_sec, YlPersistWx *out);
+bool yl_persist_wx_valid(const YlPersistWx *wx);
 int yl_ruler_rain_spans(const YlPersistWx *wx, const YlSolarPhase *phase,
                         int16_t left, int16_t right, YlRulerSpan *out, int max_out);
 

@@ -549,6 +549,187 @@ static void test_moon_and_formatting(void) {
   CHECK(!yl_valid_wmo_code(-1) && !yl_valid_wmo_code(4) && !yl_valid_wmo_code(100), "invalid WMO codes");
 }
 
+static void test_all_platforms_and_layouts(void) {
+  // All 4 layout geometries matching src/c/main.c:
+  // 0: 144x168 (basalt/diorite/flint), 1: chalk (180x180), 2: emery (200x228), 3: gabbro (260x260)
+  const struct {
+    int16_t map_w, map_h, cx, cy, r;
+    uint16_t max_land_bytes;
+  } plats[4] = {
+    { 144,  94,  72, 47, 45, 1024 },
+    { 180,  96,  90, 50, 44, 1024 },
+    { 200, 132, 100, 66, 64, 2048 },
+    { 260, 150, 130, 78, 70, 2450 },
+  };
+  uint32_t mhash = yl_world_mask_hash(YL_WORLD_MASK, sizeof(YL_WORLD_MASK));
+  const double origins[][2] = {
+    {  0.0,    0.0 },
+    { 40.0,  179.9 },
+    {-40.0, -179.9 },
+  };
+  int64_t times[3] = {
+    utc_sec(2026, 3, 20, 6, 0, 0),
+    utc_sec(2026, 6, 21, 18, 0, 0),
+    utc_sec(2026, 12, 21, 0, 0, 0),
+  };
+
+  for (int pi = 0; pi < 4; pi++) {
+    YlGlobeGeom g;
+    yl_globe_geom_init(&g, plats[pi].map_w, plats[pi].map_h, plats[pi].cx, plats[pi].cy, plats[pi].r);
+    CHECK(g.land_bytes <= plats[pi].max_land_bytes, "platform land_bytes fits MAX_LAND_BYTES");
+
+    uint8_t bits[2450], restored[2450];
+    for (int oi = 0; oi < 3; oi++) {
+      double olat = origins[oi][0], olon = origins[oi][1];
+      yl_cache_land(&g, YL_WORLD_MASK, olon, olat, bits);
+
+      MockPersist mp;
+      memset(&mp, 0, sizeof(mp));
+      CHECK(yl_land_save_chunks(&g, bits, olon, olat, mhash, 3, 10, mock_write, &mp),
+            "all-platform land save succeeds");
+      CHECK(mp.total_bytes + sizeof(YlPersistWx) + 8 < 2500, "all-platform persist < 2500 B");
+      CHECK(yl_land_load_chunks(&g, olon, olat, mhash, 3, 10, mock_read, &mp, restored),
+            "all-platform land load succeeds");
+      CHECK(memcmp(bits, restored, g.land_bytes) == 0, "all-platform land round-trip exact");
+
+      double lon0 = olon * (YL_PI / 180.0);
+      double lat0 = olat * (YL_PI / 180.0);
+      double sin_lat0 = sin(lat0), cos_lat0 = cos(lat0);
+      for (int ti = 0; ti < 3; ti++) {
+        YlSun sun = yl_sun_at(times[ti]);
+        YlSunFrame sf;
+        yl_sun_frame_init(&sun, lon0, sin_lat0, cos_lat0, &sf);
+        for (int16_t y = g.y0; y < g.y1; y++) {
+          YlScanline sl = yl_scanline_terminator(&g, &sf, y);
+          if (!sl.valid) continue;
+          double yn = (double)(2 * (g.cy - y) - 1) / (2.0 * (double)g.r);
+          for (int16_t x = sl.x_min; x < sl.x_max; x++) {
+            double xn = (double)(2 * (x - g.cx) + 1) / (2.0 * (double)g.r);
+            double rr = xn * xn + yn * yn;
+            double z = sqrt(rr >= 1.0 ? 0.0 : 1.0 - rr);
+            double s = yn * cos_lat0 + z * sin_lat0;
+            if (s > 1.0) s = 1.0; else if (s < -1.0) s = -1.0;
+            double lat = asin(s) * 180.0 / YL_PI;
+            double lon = (lon0 + atan2(xn, z * cos_lat0 - yn * sin_lat0)) * 180.0 / YL_PI;
+            bool expected = yl_is_night_lon_lat(lon, lat, &sun);
+            uint8_t got = (x < sl.c0) ? sl.n0 : (x < sl.c1 ? (uint8_t)(1 - sl.n0) : sl.n0);
+            CHECK((got != 0) == expected, "all-platform scanline matches exact terminator");
+          }
+        }
+      }
+    }
+  }
+
+  // Layout clearance checks for 144x168 and Chalk battery + BT boxes (widest "100%", ~29px stacked).
+  // 144x168: BATTERY_RIGHT=140, BATTERY_TOP=3, clear_y=2, clear_h=20 -> bottom-left (110, 22), globe (72,47) r=45.
+  double bdx = 110.0 - 72.0, bdy = 22.0 - 47.0;
+  CHECK(bdx * bdx + bdy * bdy > 45.0 * 45.0, "144x168 battery clear box avoids globe");
+  // Chalk: BATTERY_RIGHT=170, BATTERY_TOP=66, clear_y=65, clear_h=20 -> top-left (140, 65), globe (90,50) r=44.
+  double cdx = 140.0 - 90.0, cdy = 65.0 - 50.0;
+  CHECK(cdx * cdx + cdy * cdy > 44.0 * 44.0, "Chalk battery box avoids globe");
+  double crx = 170.0 - 90.0, cry = 66.0 - 90.0;
+  CHECK(crx * crx + cry * cry <= 90.0 * 90.0, "Chalk battery box inside round screen");
+}
+
+static void test_dst_transitions_and_robustness(void) {
+  // DST Fall-Back day in America/Chicago (2026-11-01: CDT -18000 -> CST -21600 at 02:00 local).
+  // Fetched at 10:00 AM CST (16:00Z): daily.time entries are local midnights (Oct 31 05Z, Nov 1 05Z, Nov 2 06Z).
+  int64_t now_fb = utc_sec(2026, 11, 1, 16, 0, 0);
+  int64_t t_oct31 = utc_sec(2026, 10, 31, 5, 0, 0);
+  int64_t t_nov01 = utc_sec(2026, 11,  1, 5, 0, 0);
+  int64_t t_nov02 = utc_sec(2026, 11,  2, 6, 0, 0);
+  int64_t sr_oct31 = utc_sec(2026, 10, 31, 12, 44, 0), ss_oct31 = utc_sec(2026, 10, 31, 23, 44, 0);
+  int64_t sr_nov01 = utc_sec(2026, 11,  1, 12, 45, 0), ss_nov01 = utc_sec(2026, 11,  1, 23, 43, 0);
+  int64_t sr_nov02 = utc_sec(2026, 11,  2, 12, 46, 0), ss_nov02 = utc_sec(2026, 11,  2, 23, 42, 0);
+  char csv[384];
+  snprintf(csv, sizeof(csv),
+           "30,-97,%lld,68,0,-21600,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld",
+           (long long)(now_fb * 1000LL),
+           (long long)t_oct31, (long long)sr_oct31, (long long)ss_oct31,
+           (long long)t_nov01, (long long)sr_nov01, (long long)ss_nov01,
+           (long long)t_nov02, (long long)sr_nov02, (long long)ss_nov02);
+  YlPersistWx wx;
+  CHECK(yl_parse_payload(csv, now_fb, &wx) == YL_PARSE_FULL, "DST fall-back payload parses");
+  CHECK(wx.solar_count == 3, "DST fall-back keeps all 3 days (yesterday not dropped)");
+  CHECK(wx.solar_days[1].day == wx.solar_days[0].day + 1, "Oct 31 -> Nov 1 consecutive day index");
+  CHECK(wx.solar_days[2].day == wx.solar_days[1].day + 1, "Nov 1 -> Nov 2 consecutive day index");
+
+  YlComputedSolarCache cache = {0};
+  // Pre-dawn night on Nov 1 (06:00Z) and post-sunset night on Nov 1 (03:00Z Nov 2) must use API solar days.
+  YlSolarPhase p_pre = yl_solar_phase_for(&wx, utc_sec(2026, 11, 1, 6, 0, 0), &cache);
+  CHECK(p_pre.valid && p_pre.night && p_pre.start == ss_oct31 && p_pre.end == sr_nov01,
+        "DST fall-back pre-dawn night uses Oct 31 sunset -> Nov 1 sunrise");
+  YlSolarPhase p_post = yl_solar_phase_for(&wx, utc_sec(2026, 11, 2, 3, 0, 0), &cache);
+  CHECK(p_post.valid && p_post.night && p_post.start == ss_nov01 && p_post.end == sr_nov02,
+        "DST fall-back post-sunset night uses Nov 1 sunset -> Nov 2 sunrise");
+
+  // DST Spring-Forward day (2026-03-08: CST -21600 -> CDT -18000).
+  int64_t now_sf = utc_sec(2026, 3, 8, 16, 0, 0);
+  snprintf(csv, sizeof(csv),
+           "30,-97,%lld,72,0,-18000,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld",
+           (long long)(now_sf * 1000LL),
+           (long long)utc_sec(2026, 3, 7, 6, 0, 0), (long long)utc_sec(2026, 3, 7, 12, 50, 0), (long long)utc_sec(2026, 3, 8, 0, 33, 0),
+           (long long)utc_sec(2026, 3, 8, 6, 0, 0), (long long)utc_sec(2026, 3, 8, 12, 49, 0), (long long)utc_sec(2026, 3, 9, 0, 34, 0),
+           (long long)utc_sec(2026, 3, 9, 5, 0, 0), (long long)utc_sec(2026, 3, 9, 12, 48, 0), (long long)utc_sec(2026, 3, 10, 0, 35, 0));
+  CHECK(yl_parse_payload(csv, now_sf, &wx) == YL_PARSE_FULL, "DST spring-forward payload parses");
+  CHECK(wx.solar_count == 3, "DST spring-forward keeps all 3 days");
+  CHECK(wx.solar_days[1].day == wx.solar_days[0].day + 1 &&
+        wx.solar_days[2].day == wx.solar_days[1].day + 1, "DST spring-forward consecutive day indices");
+
+  // Adversarial CSV inputs: overflow, huge floats, out-of-range offsets, unsorted rain spans.
+  CHECK(yl_parse_payload("30,-97,99999999999999999999999999,70,0,0", now_fb, &wx) == YL_PARSE_FULL,
+        "overflowing timestamp falls back cleanly");
+  CHECK(wx.has_stamp == 0 && wx.updated_at == now_fb, "overflowing timestamp uses now_sec");
+  CHECK(yl_parse_payload("30,-97,1000,1e20,0,0", now_fb, &wx) == YL_PARSE_LOC_ONLY,
+        "huge temperature rejected without UB");
+  CHECK(yl_parse_payload("30,-97,1000,70,1e30,0", now_fb, &wx) == YL_PARSE_LOC_ONLY,
+        "huge weather code rejected without UB");
+  CHECK(yl_parse_payload("30,-97,1000,70,0,9999999", now_fb, &wx) == YL_PARSE_FULL && wx.utc_offset == 0,
+        "out-of-range utc_offset ignored safely");
+  CHECK(yl_parse_payload("1e500,0", now_fb, &wx) == YL_PARSE_ERROR, "infinite lat rejected");
+
+  // Unsorted rain spans are sorted on parse so earlier spans are never dropped on the ruler.
+  snprintf(csv, sizeof(csv),
+           "30,-97,%lld,68,1,-21600,%lld,%lld,%lld;%lld-%lld,%lld-%lld,bad,%lld-%lld",
+           (long long)(now_fb * 1000LL),
+           (long long)t_nov01, (long long)sr_nov01, (long long)ss_nov01,
+           (long long)(sr_nov01 + 25000), (long long)(sr_nov01 + 28600),
+           (long long)(sr_nov01 + 3600),  (long long)(sr_nov01 + 7200),
+           (long long)(sr_nov01 + 100),   (long long)(sr_nov01 + 100));
+  CHECK(yl_parse_payload(csv, now_fb, &wx) == YL_PARSE_FULL, "unsorted rain payload parses");
+  CHECK(wx.rain_count == 2 && wx.rain_spans[0].start < wx.rain_spans[1].start,
+        "rain spans sorted ascending and zero-width ignored");
+  YlSolarPhase day_p = yl_solar_phase_for(&wx, now_fb, &cache);
+  YlRulerSpan bars[YL_MAX_RAIN_SPANS];
+  CHECK(yl_ruler_rain_spans(&wx, &day_p, 16, 183, bars, YL_MAX_RAIN_SPANS) == 2,
+        "both unsorted rain spans render on ruler");
+
+  // Exact pole coordinates must not produce NaN or crash.
+  YlSolarDay np = yl_computed_solar_day(20750, 90.0, 0.0);
+  YlSolarDay sp = yl_computed_solar_day(20750, -90.0, 0.0);
+  CHECK(np.sunrise == 0 && np.sunset == 0 && sp.sunrise == 0 && sp.sunset == 0,
+        "exact poles return no sunrise/sunset cleanly");
+
+  // Persist validation catches corrupted flash blobs.
+  CHECK(yl_persist_wx_valid(&wx), "valid persisted wx accepted");
+  YlPersistWx bad = wx; bad.version = 99;
+  CHECK(!yl_persist_wx_valid(&bad), "wrong persist version rejected");
+  bad = wx; bad.solar_count = 9;
+  CHECK(!yl_persist_wx_valid(&bad), "solar_count > 4 rejected");
+  bad = wx; bad.rain_count = 99;
+  CHECK(!yl_persist_wx_valid(&bad), "rain_count > 8 rejected");
+  bad = wx; bad.lat = NAN;
+  CHECK(!yl_persist_wx_valid(&bad), "NaN lat rejected");
+  bad = wx; bad.lon = 200.0f;
+  CHECK(!yl_persist_wx_valid(&bad), "out-of-range lon rejected");
+  bad = wx; bad.code = 42;
+  CHECK(!yl_persist_wx_valid(&bad), "invalid WMO code rejected");
+  bad = wx; bad.temp = 500;
+  CHECK(!yl_persist_wx_valid(&bad), "absurd temp rejected");
+  bad = wx; bad.utc_offset = 100000;
+  CHECK(!yl_persist_wx_valid(&bad), "absurd utc_offset rejected");
+}
+
 int main(void) {
   test_solar_math();
   test_scanline_terminator_exact();
@@ -560,6 +741,8 @@ int main(void) {
   test_payload_and_solar_phases();
   test_rain_on_solar_ruler();
   test_moon_and_formatting();
+  test_all_platforms_and_layouts();
+  test_dst_transitions_and_robustness();
   printf("all C core assertions passed\n");
   return 0;
 }

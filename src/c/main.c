@@ -214,6 +214,9 @@ static YlComputedSolarCache s_solar_cache;
 // Cached globe draw state.
 static int32_t s_g_lon_e4 = 99990000;
 static int32_t s_g_lat_e4 = 99990000;
+static bool s_g_has_loc = false;
+static int32_t s_g_pin_lon_e4 = 99990000;
+static int32_t s_g_pin_lat_e4 = 99990000;
 static int64_t s_g_step = -1;
 static int s_g_stars = -1;
 static int s_g_theme = -1;
@@ -387,13 +390,15 @@ static bool wx_content_equal(const YlPersistWx *a, const YlPersistWx *b) {
       a->utc_offset != b->utc_offset || a->solar_count != b->solar_count ||
       a->rain_count != b->rain_count)
     return false;
-  for (uint8_t i = 0; i < a->solar_count; i++) {
+  uint8_t n_solar = a->solar_count > 4 ? 4 : a->solar_count;
+  for (uint8_t i = 0; i < n_solar; i++) {
     if (a->solar_days[i].day != b->solar_days[i].day ||
         a->solar_days[i].sunrise != b->solar_days[i].sunrise ||
         a->solar_days[i].sunset != b->solar_days[i].sunset)
       return false;
   }
-  for (uint8_t i = 0; i < a->rain_count; i++) {
+  uint8_t n_rain = a->rain_count > YL_MAX_RAIN_SPANS ? YL_MAX_RAIN_SPANS : a->rain_count;
+  for (uint8_t i = 0; i < n_rain; i++) {
     if (a->rain_spans[i].start != b->rain_spans[i].start ||
         a->rain_spans[i].end != b->rain_spans[i].end)
       return false;
@@ -402,9 +407,10 @@ static bool wx_content_equal(const YlPersistWx *a, const YlPersistWx *b) {
 }
 
 static uint32_t rain_signature(const YlPersistWx *wx) {
-  uint32_t h = yl_fnv1a(2166136261u, &wx->rain_count, sizeof(wx->rain_count));
-  if (wx->rain_count > 0)
-    h = yl_fnv1a(h, (const uint8_t *)wx->rain_spans, wx->rain_count * sizeof(YlRainSpan));
+  uint8_t n = wx->rain_count > YL_MAX_RAIN_SPANS ? YL_MAX_RAIN_SPANS : wx->rain_count;
+  uint32_t h = yl_fnv1a(2166136261u, &n, sizeof(n));
+  if (n > 0)
+    h = yl_fnv1a(h, (const uint8_t *)wx->rain_spans, n * sizeof(YlRainSpan));
   return h;
 }
 
@@ -420,23 +426,21 @@ static void save_wx_persist(void) {
   }
 }
 
-static void send_cmd(int32_t cmd) {
+static bool send_cmd(int32_t cmd) {
   if (!connection_service_peek_pebble_app_connection())
-    return;
+    return false;
   DictionaryIterator *iter = NULL;
   if (app_message_outbox_begin(&iter) != APP_MSG_OK || !iter)
-    return;
+    return false;
   dict_write_int32(iter, MESSAGE_KEY_CMD, cmd);
-  app_message_outbox_send();
+  return app_message_outbox_send() == APP_MSG_OK;
 }
 
 static void request_sync_if_cold(void) {
   if (s_wx.has_loc || s_sync_requested)
     return;
-  if (!connection_service_peek_pebble_app_connection())
-    return;
-  s_sync_requested = true;
-  send_cmd(2);
+  if (send_cmd(2))
+    s_sync_requested = true;
 }
 
 // Fast direct framebuffer rectangle fill for sky, globe, stars, sun, moon, and pin.
@@ -518,21 +522,27 @@ static void fb_draw_globe_span(GBitmap *fb, int16_t y, int32_t row, int16_t x_fr
 #endif
 }
 
+static void ensure_land_ready(double orig_lon, double orig_lat) {
+  if (s_land_valid && s_land_lon == orig_lon && s_land_lat == orig_lat)
+    return;
+  if (load_land_cache(orig_lon, orig_lat))
+    return;
+  if (compute_land_from_resource(orig_lon, orig_lat)) {
+    s_land_lon = orig_lon;
+    s_land_lat = orig_lat;
+    s_land_valid = true;
+    s_land_unsaved = true;
+  } else {
+    s_land_valid = false;
+    s_land_unsaved = false;
+  }
+}
+
 static void fb_draw_map(GBitmap *fb, const YlSun *sun, double orig_lat, double orig_lon) {
   double lon0 = orig_lon * (YL_PI / 180.0);
   double lat0 = orig_lat * (YL_PI / 180.0);
   double sin_lat0 = sin(lat0);
   double cos_lat0 = cos(lat0);
-  if (!s_land_valid || s_land_lon != orig_lon || s_land_lat != orig_lat) {
-    if (!load_land_cache(orig_lon, orig_lat)) {
-      if (compute_land_from_resource(orig_lon, orig_lat)) {
-        s_land_lon = orig_lon;
-        s_land_lat = orig_lat;
-        s_land_valid = true;
-        s_land_unsaved = true;
-      }
-    }
-  }
   YlSunFrame sf;
   yl_sun_frame_init(sun, lon0, sin_lat0, cos_lat0, &sf);
 #if defined(PBL_COLOR)
@@ -777,7 +787,7 @@ static bool should_show_battery(int percent, bool charging) {
 
 static void draw_battery(GContext *ctx, const YlTheme *th, int percent, bool charging,
                          bool show, bool restore_uncovered_stars, int year, int stars) {
-  int16_t clear_y = (int16_t)(BATTERY_TOP - 2);
+  int16_t clear_y = (int16_t)(BATTERY_TOP - 1);
   if (!show) {
     if (restore_uncovered_stars && s_bat_valid && s_bat_shown && s_bat_clear_w > 0) {
       graphics_context_set_fill_color(ctx, th->sky);
@@ -822,7 +832,7 @@ static void draw_battery(GContext *ctx, const YlTheme *th, int percent, bool cha
 
   int16_t clear_x = (int16_t)(left - 1);
   int16_t clear_w = (int16_t)(width + 3);
-  int16_t clear_h = (int16_t)(total_h + 4);
+  int16_t clear_h = (int16_t)(total_h + 2);
 
   if (restore_uncovered_stars && s_bat_valid && s_bat_shown && s_bat_clear_x < clear_x) {
     int16_t strip_w = (int16_t)(clear_x - s_bat_clear_x);
@@ -943,7 +953,7 @@ static void update_solar_labels(const YlSolarPhase *phase, bool is_24h) {
 static bool point_near_rim(int16_t px, int16_t py) {
   if (px < 0)
     return false;
-  int32_t rim_r = GLOBE_R - 5;
+  int32_t rim_r = GLOBE_R - 6;
   int32_t dx = px - GLOBE_CX;
   int32_t dy = py - GLOBE_CY;
   return (dx * dx + dy * dy) > (rim_r * rim_r);
@@ -972,6 +982,9 @@ static void layer_update_proc(Layer *layer, GContext *ctx) {
   yl_view_origin(s_wx.has_loc != 0, s_wx.lat, s_wx.lon, &orig_lat, &orig_lon);
   int32_t orig_lon_e4 = deg_to_e4(orig_lon);
   int32_t orig_lat_e4 = deg_to_e4(orig_lat);
+  bool has_loc = s_wx.has_loc != 0;
+  int32_t pin_lon_e4 = has_loc ? deg_to_e4(s_wx.lon) : 99990000;
+  int32_t pin_lat_e4 = has_loc ? deg_to_e4(s_wx.lat) : 99990000;
   int64_t step = now_sec / YL_TERMINATOR_SEC;
 
   int year = lt_copy.tm_year + 1900;
@@ -979,18 +992,19 @@ static void layer_update_proc(Layer *layer, GContext *ctx) {
   if (day_key != s_d_day_key) {
     s_d_day_key = day_key;
     snprintf(s_d_date_text, sizeof(s_d_date_text), "%s %s %d",
-             DAYS[lt_copy.tm_wday % 7], MONTHS[lt_copy.tm_mon % 12], lt_copy.tm_mday);
+             DAYS[(unsigned)lt_copy.tm_wday % 7], MONTHS[(unsigned)lt_copy.tm_mon % 12], lt_copy.tm_mday);
     s_d_stars = yl_lit_star_count(lt_copy.tm_yday);
   }
   int stars = s_d_stars;
 
   bool show_moon = (s_flags & YL_FLAG_HIDE_MOON) == 0;
   bool show_rain = (s_flags & YL_FLAG_HIDE_RAIN) == 0;
-  bool can_shade = (s_wx.has_loc != 0) || s_default_globe;
+  bool can_shade = has_loc || s_default_globe;
   bool globe_dirty = can_shade && (s_force_full || s_g_lon_e4 != orig_lon_e4 ||
-                                   s_g_lat_e4 != orig_lat_e4 || s_g_step != step ||
-                                   s_g_stars != stars || s_g_theme != s_theme_idx ||
-                                   s_g_show_moon != show_moon);
+                                   s_g_lat_e4 != orig_lat_e4 || s_g_has_loc != has_loc ||
+                                   s_g_pin_lon_e4 != pin_lon_e4 || s_g_pin_lat_e4 != pin_lat_e4 ||
+                                   s_g_step != step || s_g_stars != stars ||
+                                   s_g_theme != s_theme_idx || s_g_show_moon != show_moon);
 
   int bat_percent = s_battery.charge_percent;
   if (bat_percent > 100) bat_percent = 100;
@@ -1063,6 +1077,9 @@ static void layer_update_proc(Layer *layer, GContext *ctx) {
     double moon_lon = 0.0, moon_lat = 0.0;
     if (show_moon)
       yl_moon_at(now_sec, &moon_lon, &moon_lat);
+    // Load/compute land mask before capturing the framebuffer so flash I/O and
+    // transient malloc never execute while holding the framebuffer lock.
+    ensure_land_ready(orig_lon, orig_lat);
     GBitmap *fb = graphics_capture_frame_buffer(ctx);
     if (fb) {
       if (sky_dirty)
@@ -1091,6 +1108,9 @@ static void layer_update_proc(Layer *layer, GContext *ctx) {
       graphics_release_frame_buffer(ctx, fb);
       s_g_lon_e4 = orig_lon_e4;
       s_g_lat_e4 = orig_lat_e4;
+      s_g_has_loc = has_loc;
+      s_g_pin_lon_e4 = pin_lon_e4;
+      s_g_pin_lat_e4 = pin_lat_e4;
       s_g_step = step;
       s_g_stars = stars;
       s_g_theme = s_theme_idx;
@@ -1182,7 +1202,9 @@ static void layer_update_proc(Layer *layer, GContext *ctx) {
     s_h_rain_hash = rain_sig;
     s_h_show_rain = show_rain;
     strncpy(s_h_start_text, s_r_start_text, sizeof(s_h_start_text) - 1);
+    s_h_start_text[sizeof(s_h_start_text) - 1] = '\0';
     strncpy(s_h_end_text, s_r_end_text, sizeof(s_h_end_text) - 1);
+    s_h_end_text[sizeof(s_h_end_text) - 1] = '\0';
   } else if (ruler_only) {
     graphics_context_set_fill_color(ctx, th->paper);
     graphics_fill_rect(ctx, GRect(0, RULER_Y - 5, w, 11), 0, GCornerNone);
@@ -1223,16 +1245,30 @@ static bool apply_flags(uint32_t flags, bool from_persist) {
   return true;
 }
 
+static bool tuple_to_int32(const Tuple *t, int32_t *out) {
+  if (!t)
+    return false;
+  if (t->type == TUPLE_INT) {
+    if (t->length == 1) { *out = t->value->int8; return true; }
+    if (t->length == 2) { *out = t->value->int16; return true; }
+    if (t->length == 4) { *out = t->value->int32; return true; }
+  } else if (t->type == TUPLE_UINT) {
+    if (t->length == 1) { *out = (int32_t)t->value->uint8; return true; }
+    if (t->length == 2) { *out = (int32_t)t->value->uint16; return true; }
+    if (t->length == 4) { *out = (int32_t)t->value->uint32; return true; }
+  }
+  return false;
+}
+
 static void inbox_received_cb(DictionaryIterator *iter, void *context) {
   (void)context;
   bool ui_changed = false;
-  Tuple *t_theme = dict_find(iter, MESSAGE_KEY_THEME);
-  if (t_theme)
-    ui_changed = apply_theme((int)t_theme->value->int32, false) || ui_changed;
+  int32_t val = 0;
+  if (tuple_to_int32(dict_find(iter, MESSAGE_KEY_THEME), &val))
+    ui_changed = apply_theme((int)val, false) || ui_changed;
 
-  Tuple *t_flags = dict_find(iter, MESSAGE_KEY_FLAGS);
-  if (t_flags)
-    ui_changed = apply_flags((uint32_t)t_flags->value->int32, false) || ui_changed;
+  if (tuple_to_int32(dict_find(iter, MESSAGE_KEY_FLAGS), &val))
+    ui_changed = apply_flags((uint32_t)val, false) || ui_changed;
 
   Tuple *t_payload = dict_find(iter, MESSAGE_KEY_PAYLOAD);
   if (t_payload && t_payload->type == TUPLE_CSTRING) {
@@ -1245,9 +1281,17 @@ static void inbox_received_cb(DictionaryIterator *iter, void *context) {
     }
     clear_startup_timers();
     if (res == YL_PARSE_LOC_ONLY) {
-      s_wx.has_loc = 1;
-      s_wx.lat = parsed.lat;
-      s_wx.lon = parsed.lon;
+      bool moved = !s_wx.has_loc ||
+                   fabs((double)s_wx.lat - (double)parsed.lat) > 0.05 ||
+                   fabs((double)s_wx.lon - (double)parsed.lon) > 0.05;
+      if (moved) {
+        s_wx = parsed;
+        s_stale = false;
+      } else {
+        s_wx.has_loc = 1;
+        s_wx.lat = parsed.lat;
+        s_wx.lon = parsed.lon;
+      }
       s_solar_cache.valid = false;
       weather_failed();
       return;
@@ -1323,7 +1367,13 @@ static void bt_handler(bool connected) {
   bool was_connected = s_bt_connected;
   s_bt_connected = connected;
   if (connected) {
-    request_sync_if_cold();
+    if (!s_wx.has_loc) {
+      request_sync_if_cold();
+    } else if (!was_connected) {
+      int64_t now_sec = (int64_t)time(NULL);
+      if (!s_wx.has_weather || s_stale || (now_sec - s_wx.updated_at) >= YL_STALE_SEC)
+        send_cmd(1);
+    }
   } else if (was_connected && (s_flags & YL_FLAG_BT_VIBE) && !quiet_time_is_active()) {
     vibes_short_pulse();
   }
@@ -1380,7 +1430,7 @@ static void restore_persist(void) {
 
   YlPersistWx stored;
   if (persist_read_data(PERSIST_KEY_WX, &stored, sizeof(stored)) == (int)sizeof(stored) &&
-      stored.version == YL_PERSIST_VERSION && stored.has_loc) {
+      yl_persist_wx_valid(&stored)) {
     s_wx = stored;
     s_persisted_wx = stored;
     s_has_persisted_wx = true;
@@ -1404,6 +1454,10 @@ static void init(void) {
   });
   window_stack_push(s_window, false);
 
+  app_message_register_inbox_received(inbox_received_cb);
+  app_message_register_outbox_failed(outbox_failed_cb);
+  app_message_open(512, 64);
+
   tick_timer_service_subscribe(MINUTE_UNIT, tick_handler);
   battery_state_service_subscribe(battery_handler);
   connection_service_subscribe((ConnectionHandlers){
@@ -1416,10 +1470,6 @@ static void init(void) {
     .change = unobstructed_change_handler,
     .did_change = unobstructed_did_change_handler,
   }, NULL);
-
-  app_message_register_inbox_received(inbox_received_cb);
-  app_message_register_outbox_failed(outbox_failed_cb);
-  app_message_open(512, 64);
 
   if (!s_wx.has_loc) {
     s_default_timer = app_timer_register(2000, default_timer_cb, NULL);
