@@ -66,8 +66,10 @@ static void test_scanline_terminator_exact(void) {
   YlGlobeGeom geoms[2];
   yl_globe_geom_init(&geoms[0], 200, 132, 100, 66, 64);
   yl_globe_geom_init(&geoms[1], 260, 150, 130, 78, 70);
-  CHECK(geoms[0].land_bytes == 512, "Emery land_bytes is 512");
-  CHECK(geoms[1].land_bytes == 613, "Gabbro land_bytes is 613");
+  CHECK(geoms[0].land_bytes == 2048, "Emery 1px land_bytes is 2048");
+  CHECK(geoms[1].land_bytes == 2450, "Gabbro 1px land_bytes is 2450");
+  CHECK(geoms[0].disc_bytes > 1500 && geoms[0].disc_bytes < 1700, "Emery disc_bytes ~1.6 KB");
+  CHECK(geoms[1].disc_bytes > 1800 && geoms[1].disc_bytes < 2000, "Gabbro disc_bytes ~1.9 KB");
 
   int64_t times[4] = {
     utc_sec(2026, 3, 20, 18, 0, 0),
@@ -86,13 +88,13 @@ static void test_scanline_terminator_exact(void) {
       YlSun sun = yl_sun_at(times[ti]);
       YlSunFrame sf;
       yl_sun_frame_init(&sun, lon0, sin_lat0, cos_lat0, &sf);
-      for (int16_t y = g->y0; y < g->y1; y += 2) {
+      for (int16_t y = g->y0; y < g->y1; y++) {
         YlScanline sl = yl_scanline_terminator(g, &sf, y);
         if (!sl.valid) continue;
         CHECK(sl.x_min >= g->x0 && sl.x_max <= g->x1 && sl.x_min < sl.x_max, "scanline bounds");
-        double yn = (double)(g->cy - (y + 1)) / (double)g->r;
-        for (int16_t x = sl.x_min; x < sl.x_max; x += 2) {
-          double xn = (double)(x + 1 - g->cx) / (double)g->r;
+        double yn = (double)(2 * (g->cy - y) - 1) / (2.0 * (double)g->r);
+        for (int16_t x = sl.x_min; x < sl.x_max; x++) {
+          double xn = (double)(2 * (x - g->cx) + 1) / (2.0 * (double)g->r);
           double rr = xn * xn + yn * yn;
           CHECK(rr <= 1.0 + 1e-9, "sample on disc");
           double z = sqrt(rr >= 1.0 ? 0.0 : 1.0 - rr);
@@ -102,30 +104,254 @@ static void test_scanline_terminator_exact(void) {
           double lon = (lon0 + atan2(xn, z * cos_lat0 - yn * sin_lat0)) * 180.0 / YL_PI;
           bool expected = yl_is_night_lon_lat(lon, lat, &sun);
           uint8_t got = (x < sl.c0) ? sl.n0 : (x < sl.c1 ? (uint8_t)(1 - sl.n0) : sl.n0);
-          CHECK((got != 0) == expected, "quadratic scanline matches exact is_night_lon_lat");
+          CHECK((got != 0) == expected, "1px quadratic scanline matches exact is_night_lon_lat");
         }
       }
     }
   }
 }
 
-static void test_land_cache(void) {
-  YlGlobeGeom g;
-  yl_globe_geom_init(&g, 200, 132, 100, 66, 64);
-  uint8_t bits[640];
+static void test_land_cache_accuracy(void) {
+  YlGlobeGeom geoms[2];
+  yl_globe_geom_init(&geoms[0], 200, 132, 100, 66, 64);
+  yl_globe_geom_init(&geoms[1], 260, 150, 130, 78, 70);
+  uint8_t bits[2450];
 
   // Center on Austin, TX (30, -97): center sample must be land.
-  double lon0 = -97.0 * (YL_PI / 180.0);
-  double lat0 = 30.0 * (YL_PI / 180.0);
-  yl_cache_land(&g, YL_WORLD_MASK, lon0, sin(lat0), cos(lat0), bits);
-  int32_t cx_i = ((g.cy - g.y0) >> 1) * g.sample_w + ((g.cx - g.x0) >> 1);
+  yl_cache_land(&geoms[0], YL_WORLD_MASK, -97.0, 30.0, bits);
+  int32_t cx_i = (geoms[0].cy - geoms[0].y0) * geoms[0].sample_w + (geoms[0].cx - geoms[0].x0);
   CHECK(((bits[cx_i >> 3] >> (cx_i & 7)) & 1) == 1, "Austin center is land");
 
   // Center on mid-Pacific (0, -140): center sample must be ocean.
-  lon0 = -140.0 * (YL_PI / 180.0);
-  lat0 = 0.0;
-  yl_cache_land(&g, YL_WORLD_MASK, lon0, sin(lat0), cos(lat0), bits);
+  yl_cache_land(&geoms[0], YL_WORLD_MASK, -140.0, 0.0, bits);
   CHECK(((bits[cx_i >> 3] >> (cx_i & 7)) & 1) == 0, "mid-Pacific center is ocean");
+
+  // Hold integer fixed-point 1px land projection against a floating-point reference across cities.
+  const double cities[][2] = {
+    { 30.267, -97.743 },  // Austin
+    { 51.507,  -0.128 },  // London
+    { 35.676, 139.650 },  // Tokyo
+    { -33.869, 151.209 }, // Sydney
+    { 31.768,  35.214 },  // Jerusalem
+    { -12.046, -77.043 }, // Lima
+  };
+  for (int gi = 0; gi < 2; gi++) {
+    const YlGlobeGeom *g = &geoms[gi];
+    for (size_t ci = 0; ci < sizeof(cities) / sizeof(cities[0]); ci++) {
+      double olat, olon;
+      yl_view_origin(true, cities[ci][0], cities[ci][1], &olat, &olon);
+      yl_cache_land(g, YL_WORLD_MASK, olon, olat, bits);
+
+      double lon0 = olon * (YL_PI / 180.0);
+      double lat0 = olat * (YL_PI / 180.0);
+      double sin_lat0 = sin(lat0), cos_lat0 = cos(lat0);
+      int diff = 0;
+      for (int16_t y = g->y0; y < g->y1; y++) {
+        int16_t xs, xe;
+        if (!yl_globe_row_span(g, y, &xs, &xe)) continue;
+        double yn = (double)(2 * (g->cy - y) - 1) / (2.0 * (double)g->r);
+        int32_t row = (int32_t)(y - g->y0) * g->sample_w;
+        for (int16_t x = xs; x < xe; x++) {
+          double xn = (double)(2 * (x - g->cx) + 1) / (2.0 * (double)g->r);
+          double rr = xn * xn + yn * yn;
+          double z = sqrt(rr >= 1.0 ? 0.0 : 1.0 - rr);
+          double s = yn * cos_lat0 + z * sin_lat0;
+          if (s > 1.0) s = 1.0; else if (s < -1.0) s = -1.0;
+          int my = (int)((YL_PI * 0.5 - asin(s)) * ((double)YL_MASK_H / YL_PI));
+          if (my < 0) my = 0; else if (my >= YL_MASK_H) my = YL_MASK_H - 1;
+          int mx = ((int)floor((lon0 + YL_PI + atan2(xn, z * cos_lat0 - yn * sin_lat0)) *
+                               ((double)YL_MASK_W / (2.0 * YL_PI)))) % YL_MASK_W;
+          if (mx < 0) mx += YL_MASK_W;
+          int mi = my * YL_MASK_W + mx;
+          int ref_land = (YL_WORLD_MASK[mi >> 3] >> (mi & 7)) & 1;
+          int32_t idx = row + (x - g->x0);
+          int got_land = (bits[idx >> 3] >> (idx & 7)) & 1;
+          if (ref_land != got_land) diff++;
+        }
+      }
+      double pct = 100.0 * (double)diff / (double)g->disc_samples;
+      CHECK(pct <= 0.15, "fixed-point 1px globe within 0.15% of float reference");
+    }
+  }
+}
+
+// In-memory Pebble Persist mock for testing checksummed chunked land cache.
+#define MOCK_SLOTS 32
+typedef struct {
+  bool used;
+  uint32_t key;
+  size_t len;
+  uint8_t data[256];
+} MockSlot;
+
+typedef struct {
+  MockSlot slots[MOCK_SLOTS];
+  size_t total_bytes;
+} MockPersist;
+
+static bool mock_write(uint32_t key, const void *buf, size_t len, void *ctx) {
+  MockPersist *mp = (MockPersist *)ctx;
+  if (len > 256) return false;
+  for (int i = 0; i < MOCK_SLOTS; i++) {
+    if (mp->slots[i].used && mp->slots[i].key == key) {
+      mp->total_bytes -= mp->slots[i].len;
+      mp->slots[i].len = len;
+      memcpy(mp->slots[i].data, buf, len);
+      mp->total_bytes += len;
+      return true;
+    }
+  }
+  for (int i = 0; i < MOCK_SLOTS; i++) {
+    if (!mp->slots[i].used) {
+      mp->slots[i].used = true;
+      mp->slots[i].key = key;
+      mp->slots[i].len = len;
+      memcpy(mp->slots[i].data, buf, len);
+      mp->total_bytes += len;
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool mock_read(uint32_t key, void *buf, size_t len, void *ctx) {
+  MockPersist *mp = (MockPersist *)ctx;
+  for (int i = 0; i < MOCK_SLOTS; i++) {
+    if (mp->slots[i].used && mp->slots[i].key == key) {
+      if (mp->slots[i].len != len) return false;
+      memcpy(buf, mp->slots[i].data, len);
+      return true;
+    }
+  }
+  return false;
+}
+
+static MockSlot *mock_find(MockPersist *mp, uint32_t key) {
+  for (int i = 0; i < MOCK_SLOTS; i++) {
+    if (mp->slots[i].used && mp->slots[i].key == key)
+      return &mp->slots[i];
+  }
+  return NULL;
+}
+
+static void test_land_persist_chunks(void) {
+  YlGlobeGeom geoms[2];
+  yl_globe_geom_init(&geoms[0], 200, 132, 100, 66, 64);
+  yl_globe_geom_init(&geoms[1], 260, 150, 130, 78, 70);
+  uint32_t mhash = yl_world_mask_hash(YL_WORLD_MASK, sizeof(YL_WORLD_MASK));
+  CHECK(mhash != 0, "mask hash non-zero");
+  CHECK(sizeof(YlLandHead) <= 256, "YlLandHead fits in 1 Persist key");
+
+  for (int gi = 0; gi < 2; gi++) {
+    const YlGlobeGeom *g = &geoms[gi];
+    uint8_t computed[2450];
+    uint8_t restored[2450];
+    yl_cache_land(g, YL_WORLD_MASK, -97.743, 30.267, computed);
+
+    MockPersist mp;
+    memset(&mp, 0, sizeof(mp));
+    CHECK(yl_land_save_chunks(g, computed, -97.743, 30.267, mhash, 3, 10, mock_write, &mp),
+          "save land chunks succeeds");
+    // Must fit comfortably under Pebble's 4096-byte total persist budget (with wx + theme).
+    CHECK(mp.total_bytes + sizeof(YlPersistWx) + 4 < 2500, "persist usage well under 4KB budget");
+
+    memset(restored, 0xAA, sizeof(restored));
+    CHECK(yl_land_load_chunks(g, -97.743, 30.267, mhash, 3, 10, mock_read, &mp, restored),
+          "load land chunks succeeds");
+    CHECK(memcmp(computed, restored, g->land_bytes) == 0,
+          "restored land bits match computed bit-for-bit");
+
+    // Different place must reject.
+    CHECK(!yl_land_load_chunks(g, -97.744, 30.267, mhash, 3, 10, mock_read, &mp, restored),
+          "different lon rejected");
+    CHECK(!yl_land_load_chunks(g, -97.743, 30.268, mhash, 3, 10, mock_read, &mp, restored),
+          "different lat rejected");
+
+    // Different mask hash must reject.
+    CHECK(!yl_land_load_chunks(g, -97.743, 30.267, mhash ^ 2u, 3, 10, mock_read, &mp, restored),
+          "different mask hash rejected");
+
+    // Different geometry must reject.
+    YlGlobeGeom shifted = *g;
+    shifted.cx += 1;
+    CHECK(!yl_land_load_chunks(&shifted, -97.743, 30.267, mhash, 3, 10, mock_read, &mp, restored),
+          "shifted geometry rejected");
+
+    // Flipped bit in a data chunk must fail checksum.
+    MockSlot *chunk2 = mock_find(&mp, 12);
+    CHECK(chunk2 != NULL, "chunk key 12 exists");
+    chunk2->data[5] ^= 0x04;
+    CHECK(!yl_land_load_chunks(g, -97.743, 30.267, mhash, 3, 10, mock_read, &mp, restored),
+          "flipped bit fails checksum");
+    chunk2->data[5] ^= 0x04;
+    CHECK(yl_land_load_chunks(g, -97.743, 30.267, mhash, 3, 10, mock_read, &mp, restored),
+          "restored bit passes checksum again");
+
+    // Missing chunk must fail.
+    chunk2->used = false;
+    CHECK(!yl_land_load_chunks(g, -97.743, 30.267, mhash, 3, 10, mock_read, &mp, restored),
+          "missing data key rejected");
+    chunk2->used = true;
+
+    // Short header must fail.
+    MockSlot *head = mock_find(&mp, 3);
+    CHECK(head != NULL, "header key 3 exists");
+    head->len -= 4;
+    CHECK(!yl_land_load_chunks(g, -97.743, 30.267, mhash, 3, 10, mock_read, &mp, restored),
+          "short header rejected");
+  }
+}
+
+static void test_moon_sublunar_ephemeris(void) {
+  int count = 0;
+  long long t_sec;
+  double exp_lon, exp_lat;
+  double max_err_deg = 0.0;
+  while (scanf("%lld %lf %lf", &t_sec, &exp_lon, &exp_lat) == 3) {
+    double got_lon = 0.0, got_lat = 0.0;
+    yl_moon_at((int64_t)t_sec, &got_lon, &got_lat);
+    double dlon = (got_lon - exp_lon) * (YL_PI / 180.0);
+    double lat1 = got_lat * (YL_PI / 180.0);
+    double lat2 = exp_lat * (YL_PI / 180.0);
+    double cos_sep = sin(lat1) * sin(lat2) + cos(lat1) * cos(lat2) * cos(dlon);
+    if (cos_sep > 1.0) cos_sep = 1.0;
+    if (cos_sep < -1.0) cos_sep = -1.0;
+    double err_deg = acos(cos_sep) * (180.0 / YL_PI);
+    if (err_deg > max_err_deg) max_err_deg = err_deg;
+    CHECK(err_deg <= 0.40, "sub-lunar point within 0.40 deg of astropy ephemeris");
+    // Also verify projected marker on Emery and Gabbro stays within 1 pixel of astropy.
+    double olat = 31.7683 * (YL_PI / 180.0), olon = 35.2137 * (YL_PI / 180.0);
+    YlGlobeGeom g_gabbro;
+    yl_globe_geom_init(&g_gabbro, 260, 150, 130, 78, 70);
+    YlPoint p_got = yl_project_globe(&g_gabbro, got_lon, got_lat, olon, sin(olat), cos(olat));
+    YlPoint p_exp = yl_project_globe(&g_gabbro, exp_lon, exp_lat, olon, sin(olat), cos(olat));
+    if (p_got.visible && p_exp.visible) {
+      CHECK(abs(p_got.x - p_exp.x) <= 1 && abs(p_got.y - p_exp.y) <= 1,
+            "projected sub-lunar marker within 1px of astropy");
+    }
+    count++;
+  }
+  CHECK(count == 60, "checked all 60 astropy moon fixture points");
+}
+
+static void test_battery(void) {
+  CHECK(yl_battery_fill_width(0, 9) == 0, "0% fill is 0");
+  CHECK(yl_battery_fill_width(1, 9) == 1, "1% fill is at least 1px");
+  CHECK(yl_battery_fill_width(5, 9) == 1, "5% fill is 1px");
+  CHECK(yl_battery_fill_width(50, 9) == 5, "50% fill is 5px");
+  CHECK(yl_battery_fill_width(100, 9) == 9, "100% fill is full 9px");
+  CHECK(yl_battery_fill_width(-10, 9) == 0, "negative clamped to 0");
+  CHECK(yl_battery_fill_width(120, 9) == 9, ">100 clamped to full");
+
+  // Layout clearance check for widest case ("100%", ~46px wide):
+  // Emery: right=191, top=6, h=9 -> box [144..192, 4..16], globe center (100,66) r=64.
+  double edx = 144.0 - 100.0, edy = 16.0 - 66.0;
+  CHECK(edx * edx + edy * edy > 64.0 * 64.0, "Emery battery box clear of globe");
+  // Gabbro: right=249, top=102, h=9 -> box [202..250, 100..112], globe (130,78) r=70, screen (130,130) r=130.
+  double gdx = 202.0 - 130.0, gdy = 100.0 - 78.0;
+  CHECK(gdx * gdx + gdy * gdy > 70.0 * 70.0, "Gabbro battery box clear of globe");
+  double sdx = 250.0 - 130.0, sdy = 100.0 - 130.0;
+  CHECK(sdx * sdx + sdy * sdy <= 130.0 * 130.0, "Gabbro battery box inside round screen");
 }
 
 static void test_stars(void) {
@@ -250,7 +476,10 @@ static void test_moon_and_formatting(void) {
 int main(void) {
   test_solar_math();
   test_scanline_terminator_exact();
-  test_land_cache();
+  test_land_cache_accuracy();
+  test_land_persist_chunks();
+  test_moon_sublunar_ephemeris();
+  test_battery();
   test_stars();
   test_payload_and_solar_phases();
   test_moon_and_formatting();

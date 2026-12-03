@@ -14,8 +14,8 @@ are a separate implementation.
 
 ## Map
 
-Globe land/lake pixels in `src/embeddedjs/worldmask.js` are rasterized from
-Natural Earth 1:110m vectors. Natural Earth is in the public domain; credit is
+Globe land/lake pixels in `src/c/worldmask.c` are rasterized from
+Natural Earth 1:50m vectors. Natural Earth is in the public domain; credit is
 optional. Made with Natural Earth.
 
 - https://www.naturalearthdata.com/about/terms-of-use/
@@ -47,16 +47,22 @@ sunrise threshold follow NOAA Global Monitoring Laboratory solar calculations
 - https://gml.noaa.gov/grad/solcalc/
 - https://gml.noaa.gov/grad/solcalc/solareqns.PDF
 
-Moon-phase index uses the mean synodic month and new-moon epoch JDE 2451550.1
-from Jean Meeus, *Astronomical Algorithms*, 2nd ed. (Willmann-Bell, 1998).
+Moon-phase index uses the mean synodic month and new-moon epoch JDE 2451550.1,
+and sub-lunar coordinates use the main terms of the lunar series (ch. 47) from
+Jean Meeus, *Astronomical Algorithms*, 2nd ed. (Willmann-Bell, 1998).
 Phase bitmaps are original.
 
 ## Platform
 
-Built with the [Rebble / Pebble SDK](https://developer.repebble.com), the
-[Moddable](https://www.moddable.com/) XS runtime and Commodetto/Poco renderer,
-and the `@moddable/pebbleproxy` build helper (LGPL-3.0-or-later). Those are
-not vendored in this repository.
+Built with the [Rebble / Pebble SDK](https://developer.repebble.com) as a native
+C app (versions up to 1.2.1 ran on the [Moddable](https://www.moddable.com/) XS
+runtime).
 
 On-watch type uses Pebble system fonts **Bitham-Bold** and **Gothic-Bold**;
 the font files are not included here.
+
+## Contributors
+
+- Gabriel Ganeles (`gganeles`): 1 px fixed-point globe projection, Natural Earth
+  1:50m land mask, sub-lunar Moon marker, sky battery indicator, and checksummed
+  land persistence design.

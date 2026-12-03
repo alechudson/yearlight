@@ -8,6 +8,8 @@
 #define YL_STALE_SEC 7200
 #define YL_GLOBE_TILT_MAX 40.0
 #define YL_PERSIST_VERSION 1
+#define YL_LAND_CACHE_VERSION 2
+#define YL_LAND_CHUNK_BYTES 240
 
 typedef enum {
   YL_ICON_NONE = -1,
@@ -82,8 +84,30 @@ typedef struct {
   int16_t y0;
   int16_t y1;
   int16_t sample_w;
+  int16_t sample_h;
   uint16_t land_bytes;
+  uint16_t disc_samples;
+  uint16_t disc_bytes;
 } YlGlobeGeom;
+
+typedef struct __attribute__((packed)) {
+  uint16_t version;
+  uint16_t bytes;
+  int16_t cx;
+  int16_t cy;
+  int16_t r;
+  int16_t x0;
+  int16_t y0;
+  int16_t sample_w;
+  int16_t sample_h;
+  uint32_t mask_hash;
+  uint32_t checksum;
+  double lon;
+  double lat;
+} YlLandHead;
+
+typedef bool (*YlLandReadFn)(uint32_t key, void *buf, size_t len, void *ctx);
+typedef bool (*YlLandWriteFn)(uint32_t key, const void *buf, size_t len, void *ctx);
 
 typedef struct {
   double vx;
@@ -111,16 +135,31 @@ typedef struct {
 } YlComputedSolarCache;
 
 void yl_globe_geom_init(YlGlobeGeom *g, int16_t map_w, int16_t map_h, int16_t cx, int16_t cy, int16_t r);
+bool yl_globe_row_span(const YlGlobeGeom *g, int16_t y, int16_t *out_x_min, int16_t *out_x_max);
 void yl_view_origin(bool has_loc, double lat, double lon, double *out_lat, double *out_lon);
 
 YlSun yl_sun_at(int64_t unix_sec);
+void yl_moon_at(int64_t unix_sec, double *out_lon, double *out_lat);
 bool yl_is_night_lon_lat(double lon, double lat, const YlSun *sun);
 YlPoint yl_project_globe(const YlGlobeGeom *g, double lon, double lat, double lon0, double sin_lat0, double cos_lat0);
 
 void yl_cache_land(const YlGlobeGeom *g, const uint8_t *world_mask,
-                   double lon0, double sin_lat0, double cos_lat0, uint8_t *land_bits);
+                   double lon_deg, double lat_deg, uint8_t *land_bits);
 void yl_sun_frame_init(const YlSun *sun, double lon0, double sin_lat0, double cos_lat0, YlSunFrame *out);
 YlScanline yl_scanline_terminator(const YlGlobeGeom *g, const YlSunFrame *sf, int16_t y);
+
+uint32_t yl_fnv1a(uint32_t h, const uint8_t *data, size_t n);
+uint32_t yl_world_mask_hash(const uint8_t *world_mask, size_t len);
+void yl_land_head_init(YlLandHead *head, const YlGlobeGeom *g, double lon, double lat,
+                       uint32_t mask_hash, uint32_t checksum);
+bool yl_land_save_chunks(const YlGlobeGeom *g, const uint8_t *land_bits, double lon, double lat,
+                         uint32_t mask_hash, uint32_t head_key, uint32_t data_key_base,
+                         YlLandWriteFn write_fn, void *ctx);
+bool yl_land_load_chunks(const YlGlobeGeom *g, double lon, double lat, uint32_t mask_hash,
+                         uint32_t head_key, uint32_t data_key_base,
+                         YlLandReadFn read_fn, void *ctx, uint8_t *land_bits);
+
+int yl_battery_fill_width(int percent, int inner_w);
 
 YlSolarDay yl_computed_solar_day(int32_t k, double lat, double lon);
 YlSolarPhase yl_solar_phase_in(const YlSolarDay *days, uint8_t count, int64_t now_sec);

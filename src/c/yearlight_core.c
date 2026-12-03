@@ -11,11 +11,19 @@
 // sin(-0.833 deg): NOAA apparent sunrise (refraction + solar radius).
 #define YL_NIGHT_SIN (-0.014538077865225484)
 #define YL_RAD (M_PI / 180.0)
-#define YL_HALF_PI (M_PI * 0.5)
+
+// Minimax polynomial coefficients for atan on [0, 1] in binary turns (2^32 = 360 deg),
+// Abramowitz & Stegun 4.4.49 (error < 1e-5 rad).
+static const int64_t YL_ATAN_K[5] = {
+  683473678LL, -225781269LL, 123138132LL, -58193963LL, 14242151LL
+};
+
+// Cached sine of each world-mask row's top edge latitude in 1/256 px units.
+static int32_t s_lat_edge[YL_MASK_H + 1];
+static int16_t s_lat_edge_r = 0;
 
 static double js_mod(double a, double b) {
-  double r = fmod(a, b);
-  return r;
+  return fmod(a, b);
 }
 
 static int64_t floor_div_i64(int64_t a, int64_t b) {
@@ -26,29 +34,122 @@ static int64_t floor_div_i64(int64_t a, int64_t b) {
   return q;
 }
 
+static uint32_t isqrt32(uint32_t n) {
+  uint32_t root = 0;
+  uint32_t bit = 1u << 30;
+  while (bit > n)
+    bit >>= 2;
+  while (bit) {
+    if (n >= root + bit) {
+      n -= root + bit;
+      root = (root >> 1) + bit;
+    } else {
+      root >>= 1;
+    }
+    bit >>= 2;
+  }
+  return root;
+}
+
+// atan2(y, x) in binary turns, for |x|, |y| < 2^15.
+static uint32_t atan2_turn(int32_t y, int32_t x) {
+  if (x == 0 && y == 0)
+    return 0;
+  const uint32_t ax = (uint32_t)(x < 0 ? -x : x);
+  const uint32_t ay = (uint32_t)(y < 0 ? -y : y);
+  const bool steep = ay > ax;
+  const int64_t z = ((int64_t)(steep ? ax : ay) << 16) / (int64_t)(steep ? ay : ax);
+  const int64_t z2 = (z * z) >> 16;
+  int64_t p = YL_ATAN_K[4];
+  for (int k = 3; k >= 0; k--)
+    p = YL_ATAN_K[k] + ((p * z2) >> 16);
+  uint32_t a = (uint32_t)((p * z) >> 16);
+  if (steep)
+    a = (1u << 30) - a;
+  if (x < 0)
+    a = (1u << 31) - a;
+  if (y < 0)
+    a = 0u - a;
+  return a;
+}
+
+static uint32_t turn_from_deg(double deg) {
+  return (uint32_t)(int64_t)llround(deg / 360.0 * 4294967296.0);
+}
+
+static void ensure_lat_edges(int16_t r) {
+  if (s_lat_edge_r == r)
+    return;
+  for (int k = 0; k <= YL_MASK_H; k++) {
+    s_lat_edge[k] = (int32_t)lround(sin((90.0 - 180.0 * k / (double)YL_MASK_H) * YL_RAD) *
+                                    (double)r * 256.0);
+  }
+  s_lat_edge_r = r;
+}
+
+static int lat_row(int32_t py) {
+  int lo = 0;
+  int hi = YL_MASK_H;
+  while (lo < hi) {
+    const int mid = (lo + hi + 1) >> 1;
+    if (s_lat_edge[mid] >= py)
+      lo = mid;
+    else
+      hi = mid - 1;
+  }
+  return lo < YL_MASK_H ? lo : YL_MASK_H - 1;
+}
+
+bool yl_globe_row_span(const YlGlobeGeom *g, int16_t y, int16_t *out_x_min, int16_t *out_x_max) {
+  if (y < g->y0 || y >= g->y1)
+    return false;
+  int32_t hy = 2 * (g->cy - y) - 1;
+  int32_t rem = 4 * (int32_t)g->r * (int32_t)g->r - hy * hy;
+  if (rem < 0)
+    return false;
+  int32_t max_hx = (int32_t)isqrt32((uint32_t)rem);
+  int16_t half_span = (int16_t)((max_hx + 1) >> 1);
+  int16_t x_min = (int16_t)(g->cx - half_span);
+  if (x_min < g->x0) x_min = g->x0;
+  int16_t x_max = (int16_t)(g->cx + half_span);
+  if (x_max > g->x1) x_max = g->x1;
+  if (x_min >= x_max)
+    return false;
+  *out_x_min = x_min;
+  *out_x_max = x_max;
+  return true;
+}
+
 void yl_globe_geom_init(YlGlobeGeom *g, int16_t map_w, int16_t map_h, int16_t cx, int16_t cy, int16_t r) {
   g->map_w = map_w;
   g->map_h = map_h;
   g->cx = cx;
   g->cy = cy;
   g->r = r;
-  int16_t x0 = (cx - r) & ~1;
+  int16_t x0 = (int16_t)(cx - r);
   if (x0 < 0) x0 = 0;
-  int16_t x1 = ((cx + r - 1) & ~1);
-  if (x1 > map_w - 2) x1 = map_w - 2;
-  x1 += 2;
-  int16_t y0 = (cy - r) & ~1;
+  int16_t x1 = (int16_t)(cx + r);
+  if (x1 > map_w) x1 = map_w;
+  int16_t y0 = (int16_t)(cy - r);
   if (y0 < 0) y0 = 0;
-  int16_t y1 = ((cy + r - 1) & ~1);
-  if (y1 > map_h - 2) y1 = map_h - 2;
-  y1 += 2;
+  int16_t y1 = (int16_t)(cy + r);
+  if (y1 > map_h) y1 = map_h;
   g->x0 = x0;
   g->x1 = x1;
   g->y0 = y0;
   g->y1 = y1;
-  g->sample_w = (x1 - x0) >> 1;
-  int32_t sample_h = (y1 - y0) >> 1;
-  g->land_bytes = (uint16_t)((g->sample_w * sample_h + 7) >> 3);
+  g->sample_w = (int16_t)(x1 - x0);
+  g->sample_h = (int16_t)(y1 - y0);
+  g->land_bytes = (uint16_t)(((int32_t)g->sample_w * (int32_t)g->sample_h + 7) >> 3);
+
+  uint32_t disc = 0;
+  for (int16_t y = y0; y < y1; y++) {
+    int16_t xs, xe;
+    if (yl_globe_row_span(g, y, &xs, &xe))
+      disc += (uint32_t)(xe - xs);
+  }
+  g->disc_samples = (uint16_t)disc;
+  g->disc_bytes = (uint16_t)((disc + 7u) >> 3);
 }
 
 void yl_view_origin(bool has_loc, double lat, double lon, double *out_lat, double *out_lon) {
@@ -96,6 +197,29 @@ YlSun yl_sun_at(int64_t unix_sec) {
   return s;
 }
 
+// Sub-lunar point: where the Moon is overhead. Main terms of the lunar series
+// (Meeus, Astronomical Algorithms, ch. 47) stay within ~0.35 deg of astropy.
+void yl_moon_at(int64_t unix_sec, double *out_lon, double *out_lat) {
+  const double n = (double)unix_sec / 86400.0 - 10957.5;
+  const double d = (297.8502 + 12.19074912 * n) * YL_RAD;   // mean elongation
+  const double m = (357.5291 + 0.98560028 * n) * YL_RAD;    // Sun's mean anomaly
+  const double mp = (134.9634 + 13.06499295 * n) * YL_RAD;  // Moon's mean anomaly
+  const double f = (93.2721 + 13.22935024 * n) * YL_RAD;    // argument of latitude
+  const double lambda = (218.3165 + 13.17639648 * n + 6.289 * sin(mp) + 1.274 * sin(2.0 * d - mp) +
+                         0.658 * sin(2.0 * d) + 0.214 * sin(2.0 * mp) - 0.186 * sin(m) -
+                         0.114 * sin(2.0 * f)) * YL_RAD;
+  const double beta = (5.128 * sin(f) + 0.281 * sin(mp + f) + 0.278 * sin(mp - f) +
+                       0.173 * sin(2.0 * d - f)) * YL_RAD;
+  const double tilt = (23.439 - 0.0000004 * n) * YL_RAD;
+  const double ra = atan2(sin(lambda) * cos(tilt) - tan(beta) * sin(tilt), cos(lambda)) / YL_RAD;
+  const double gmst = 280.46061837 + 360.98564736629 * n;
+  double wrapped = fmod(fmod(ra - gmst, 360.0) + 540.0, 360.0);
+  if (wrapped < 0.0)
+    wrapped += 360.0;
+  *out_lon = wrapped - 180.0;
+  *out_lat = asin(sin(beta) * cos(tilt) + cos(beta) * sin(tilt) * sin(lambda)) / YL_RAD;
+}
+
 bool yl_is_night_lon_lat(double lon, double lat, const YlSun *sun) {
   double x_a = (lon + 180.0) * YL_RAD;
   double lat_r = lat * YL_RAD;
@@ -118,44 +242,37 @@ YlPoint yl_project_globe(const YlGlobeGeom *g, double lon, double lat,
   return p;
 }
 
+// Inverse orthographic projection at 1 px per sample using integer fixed-point math
+// (1/256 px positions, Q15 view rotation, binary turns) to avoid soft-float trig per pixel.
 void yl_cache_land(const YlGlobeGeom *g, const uint8_t *world_mask,
-                   double lon0, double sin_lat0, double cos_lat0, uint8_t *land_bits) {
+                   double lon_deg, double lat_deg, uint8_t *land_bits) {
   memset(land_bits, 0, g->land_bytes);
-  const double inv_r = 1.0 / (double)g->r;
-  const double rad_to_mx = (double)YL_MASK_W / (2.0 * M_PI);
-  const double rad_to_my = (double)YL_MASK_H / M_PI;
-  const double lon_off = lon0 + M_PI;
+  ensure_lat_edges(g->r);
 
-  for (int16_t y = g->y0; y < g->y1; y += 2) {
-    double yn = (double)(g->cy - (y + 1)) * inv_r;
-    double yy = yn * yn;
-    if (yy > 1.0)
+  const int32_t r2 = 4 * (int32_t)g->r * (int32_t)g->r;
+  const int32_t c0 = (int32_t)lround(cos(lat_deg * YL_RAD) * 32768.0);
+  const int32_t s0 = (int32_t)lround(sin(lat_deg * YL_RAD) * 32768.0);
+  // +180 deg: mask column 0 is longitude -180.
+  const uint32_t lon0 = turn_from_deg(lon_deg) + 0x80000000u;
+
+  for (int16_t y = g->y0; y < g->y1; y++) {
+    int16_t x_min, x_max;
+    if (!yl_globe_row_span(g, y, &x_min, &x_max))
       continue;
-    double max_dx = sqrt(1.0 - yy) * (double)g->r;
-    int16_t x_start = ((int16_t)floor((double)g->cx - 1.0 - max_dx)) & ~1;
-    if (x_start < g->x0) x_start = g->x0;
-    int16_t x_end = ((int16_t)ceil((double)g->cx - 1.0 + max_dx) + 2) & ~1;
-    if (x_end > g->x1) x_end = g->x1;
-    int32_t row = ((y - g->y0) >> 1) * g->sample_w;
-    double yn_cos = yn * cos_lat0;
-    double yn_sin = yn * sin_lat0;
-    for (int16_t x = x_start; x < x_end; x += 2) {
-      double xn = (double)(x + 1 - g->cx) * inv_r;
-      double rr = xn * xn + yy;
-      if (rr > 1.0)
-        continue;
-      double z = sqrt(1.0 - rr);
-      double s = yn_cos + z * sin_lat0;
-      if (s > 1.0) s = 1.0;
-      else if (s < -1.0) s = -1.0;
-      int my = (int)((YL_HALF_PI - asin(s)) * rad_to_my);
-      if (my < 0) my = 0;
-      else if (my >= YL_MASK_H) my = YL_MASK_H - 1;
-      int mx = ((int)floor((lon_off + atan2(xn, z * cos_lat0 - yn_sin)) * rad_to_mx)) % YL_MASK_W;
-      if (mx < 0) mx += YL_MASK_W;
-      int mi = my * YL_MASK_W + mx;
-      if ((world_mask[mi >> 3] >> (mi & 7)) & 1) {
-        int32_t idx = row + ((x - g->x0) >> 1);
+    const int32_t hy = 2 * (g->cy - y) - 1;
+    const int32_t yq = hy * 128;
+    const int32_t rem_y = r2 - hy * hy;
+    const int32_t row = (int32_t)(y - g->y0) * g->sample_w;
+    for (int16_t x = x_min; x < x_max; x++) {
+      const int32_t hx = 2 * (x - g->cx) + 1;
+      const int32_t zq = (int32_t)isqrt32((uint32_t)(rem_y - hx * hx) << 14);
+      const int32_t py = (yq * c0 + zq * s0) >> 15;
+      const int32_t pz = (zq * c0 - yq * s0) >> 15;
+      const uint32_t a = lon0 + atan2_turn(hx * 128, pz);
+      const int mx = (int)(((uint64_t)a * YL_MASK_W) >> 32);
+      const int bit = lat_row(py) * YL_MASK_W + mx;
+      if ((world_mask[bit >> 3] >> (bit & 7)) & 1) {
+        const int32_t idx = row + (x - g->x0);
         land_bits[idx >> 3] |= (uint8_t)(1u << (idx & 7));
       }
     }
@@ -178,9 +295,10 @@ void yl_sun_frame_init(const YlSun *sun, double lon0, double sin_lat0, double co
 
 static uint8_t is_sample_night(const YlGlobeGeom *g, int16_t x, double c, double row_base,
                                const YlSunFrame *sf) {
-  double xn = (double)(x + 1 - g->cx) / (double)g->r;
+  double xn = (double)(2 * (x - g->cx) + 1) / (2.0 * (double)g->r);
   double d = row_base - sf->vx * xn;
   double z2 = c - xn * xn;
+  if (z2 < 0.0) z2 = 0.0;
   if (sf->vz >= 0.0)
     return (d > 0.0 && sf->vz2 * z2 < d * d) ? 1 : 0;
   return (d > 0.0 || (d < 0.0 ? sf->vz2 * z2 > d * d : z2 > 0.0)) ? 1 : 0;
@@ -188,30 +306,14 @@ static uint8_t is_sample_night(const YlGlobeGeom *g, int16_t x, double c, double
 
 YlScanline yl_scanline_terminator(const YlGlobeGeom *g, const YlSunFrame *sf, int16_t y) {
   YlScanline out = { 0, 0, 0, 0, 0, false };
-  double yn = (double)(g->cy - (y + 1)) / (double)g->r;
+  int16_t x_min, x_max;
+  if (!yl_globe_row_span(g, y, &x_min, &x_max))
+    return out;
+
+  double yn = (double)(2 * (g->cy - y) - 1) / (2.0 * (double)g->r);
   double c = 1.0 - yn * yn;
-  if (c < 0.0)
-    return out;
+  if (c < 0.0) c = 0.0;
   double half = sqrt(c);
-  double max_dx = half * (double)g->r;
-  int16_t x_min = ((int16_t)floor((double)g->cx - 1.0 - max_dx)) & ~1;
-  if (x_min < g->x0) x_min = g->x0;
-  while (x_min < g->x1) {
-    double xn = (double)(x_min + 1 - g->cx) / (double)g->r;
-    if (xn * xn <= c)
-      break;
-    x_min += 2;
-  }
-  int16_t x_max = ((int16_t)ceil((double)g->cx - 1.0 + max_dx) + 2) & ~1;
-  if (x_max > g->x1) x_max = g->x1;
-  while (x_max > x_min) {
-    double xn = (double)(x_max - 1 - g->cx) / (double)g->r;
-    if (xn * xn <= c)
-      break;
-    x_max -= 2;
-  }
-  if (x_min >= x_max)
-    return out;
 
   double row_base = YL_NIGHT_SIN - sf->vy * yn;
   uint8_t n0 = is_sample_night(g, x_min, c, row_base, sf);
@@ -233,13 +335,13 @@ YlScanline yl_scanline_terminator(const YlGlobeGeom *g, const YlSunFrame *sf, in
         double rhs = row_base - sf->vx * r;
         if (sf->vz != 0.0 && (sf->vz > 0.0 ? rhs < -1e-12 : rhs > 1e-12))
           continue;
-        int16_t rx = ((int16_t)floor((double)g->cx - 1.0 + r * (double)g->r)) & ~1;
+        int16_t rx = (int16_t)floor((double)g->cx - 0.5 + r * (double)g->r);
         int16_t p = rx - 2;
         if (p < prev) p = prev;
-        int16_t hi = rx + 6;
+        int16_t hi = rx + 4;
         if (hi > x_max) hi = x_max;
         while (p < hi && is_sample_night(g, p, c, row_base, sf) == n_cur)
-          p += 2;
+          p += 1;
         if (p < hi && p > prev) {
           if (c0 == x_max)
             c0 = p;
@@ -259,6 +361,128 @@ YlScanline yl_scanline_terminator(const YlGlobeGeom *g, const YlSunFrame *sf, in
   out.n0 = n0;
   out.valid = true;
   return out;
+}
+
+uint32_t yl_fnv1a(uint32_t h, const uint8_t *data, size_t n) {
+  for (size_t i = 0; i < n; i++)
+    h = (h ^ data[i]) * 16777619u;
+  return h;
+}
+
+uint32_t yl_world_mask_hash(const uint8_t *world_mask, size_t len) {
+  return yl_fnv1a(2166136261u, world_mask, len) | 1u;
+}
+
+void yl_land_head_init(YlLandHead *head, const YlGlobeGeom *g, double lon, double lat,
+                       uint32_t mask_hash, uint32_t checksum) {
+  memset(head, 0, sizeof(*head));
+  head->version = YL_LAND_CACHE_VERSION;
+  head->bytes = g->disc_bytes;
+  head->cx = g->cx;
+  head->cy = g->cy;
+  head->r = g->r;
+  head->x0 = g->x0;
+  head->y0 = g->y0;
+  head->sample_w = g->sample_w;
+  head->sample_h = g->sample_h;
+  head->mask_hash = mask_hash;
+  head->checksum = checksum;
+  head->lon = lon == 0.0 ? 0.0 : lon;
+  head->lat = lat == 0.0 ? 0.0 : lat;
+}
+
+bool yl_land_save_chunks(const YlGlobeGeom *g, const uint8_t *land_bits, double lon, double lat,
+                         uint32_t mask_hash, uint32_t head_key, uint32_t data_key_base,
+                         YlLandWriteFn write_fn, void *ctx) {
+  uint8_t chunk[YL_LAND_CHUNK_BYTES];
+  uint32_t hash = 2166136261u;
+  uint32_t key = data_key_base;
+  size_t n = 0;
+  memset(chunk, 0, sizeof(chunk));
+
+  for (int16_t y = g->y0; y < g->y1; y++) {
+    int16_t x_min, x_max;
+    if (!yl_globe_row_span(g, y, &x_min, &x_max))
+      continue;
+    int32_t row = (int32_t)(y - g->y0) * g->sample_w;
+    for (int16_t x = x_min; x < x_max; x++) {
+      int32_t idx = row + (x - g->x0);
+      if ((land_bits[idx >> 3] >> (idx & 7)) & 1)
+        chunk[n >> 3] |= (uint8_t)(1u << (n & 7));
+      if (++n == YL_LAND_CHUNK_BYTES * 8) {
+        hash = yl_fnv1a(hash, chunk, YL_LAND_CHUNK_BYTES);
+        if (!write_fn(key++, chunk, YL_LAND_CHUNK_BYTES, ctx))
+          return false;
+        memset(chunk, 0, sizeof(chunk));
+        n = 0;
+      }
+    }
+  }
+  if (n > 0) {
+    size_t len = (n + 7) >> 3;
+    hash = yl_fnv1a(hash, chunk, len);
+    if (!write_fn(key++, chunk, len, ctx))
+      return false;
+  }
+
+  // Write the header last so an interrupted save fails checksum on next launch.
+  YlLandHead head;
+  yl_land_head_init(&head, g, lon, lat, mask_hash, hash);
+  return write_fn(head_key, &head, sizeof(head), ctx);
+}
+
+bool yl_land_load_chunks(const YlGlobeGeom *g, double lon, double lat, uint32_t mask_hash,
+                         uint32_t head_key, uint32_t data_key_base,
+                         YlLandReadFn read_fn, void *ctx, uint8_t *land_bits) {
+  YlLandHead stored;
+  if (!read_fn(head_key, &stored, sizeof(stored), ctx))
+    return false;
+  YlLandHead want;
+  yl_land_head_init(&want, g, lon, lat, mask_hash, stored.checksum);
+  if (memcmp(&want, &stored, sizeof(want)) != 0)
+    return false;
+
+  uint8_t chunk[YL_LAND_CHUNK_BYTES];
+  uint32_t hash = 2166136261u;
+  uint32_t key = data_key_base;
+  size_t remaining = g->disc_bytes;
+  size_t n = 0;
+  memset(land_bits, 0, g->land_bytes);
+
+  for (int16_t y = g->y0; y < g->y1; y++) {
+    int16_t x_min, x_max;
+    if (!yl_globe_row_span(g, y, &x_min, &x_max))
+      continue;
+    int32_t row = (int32_t)(y - g->y0) * g->sample_w;
+    for (int16_t x = x_min; x < x_max; x++, n++) {
+      if (n == YL_LAND_CHUNK_BYTES * 8)
+        n = 0;
+      if (n == 0) {
+        size_t len = remaining < YL_LAND_CHUNK_BYTES ? remaining : YL_LAND_CHUNK_BYTES;
+        if (len == 0 || !read_fn(key++, chunk, len, ctx))
+          return false;
+        remaining -= len;
+        hash = yl_fnv1a(hash, chunk, len);
+      }
+      if ((chunk[n >> 3] >> (n & 7)) & 1) {
+        int32_t idx = row + (x - g->x0);
+        land_bits[idx >> 3] |= (uint8_t)(1u << (idx & 7));
+      }
+    }
+  }
+  return remaining == 0 && hash == stored.checksum;
+}
+
+int yl_battery_fill_width(int percent, int inner_w) {
+  if (percent < 0) percent = 0;
+  if (percent > 100) percent = 100;
+  if (inner_w <= 0) return 0;
+  int w = (percent * inner_w + 50) / 100;
+  if (percent > 0 && w < 1)
+    w = 1;
+  if (w > inner_w)
+    w = inner_w;
+  return w;
 }
 
 YlSolarDay yl_computed_solar_day(int32_t k, double lat, double lon) {
