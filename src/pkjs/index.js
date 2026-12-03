@@ -1,6 +1,7 @@
 var sendTries = 0;
 var lastPayload = null;
 var lastTheme = -1;
+var lastFlags = -1;
 var sending = false;
 var delivered = false;
 var wxGen = 0;
@@ -21,17 +22,51 @@ var RAIN_GAP_MERGE_SEC = 45 * 60;
 var MAX_RAIN_SPANS = 8;
 
 var THEMES = ["classic", "black", "white", "gray", "black-gray"];
+var BATTERY_MODES = ["always", "low", "off"];
+
+function parseFixedCoords(text) {
+	if (typeof text !== "string")
+		return null;
+	var m = text.trim().match(/^(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)$/);
+	if (!m)
+		return null;
+	var lat = Number(m[1]);
+	var lon = Number(m[2]);
+	if (!isFinite(lat) || !isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180)
+		return null;
+	return { lat: lat, lon: lon, label: lat.toFixed(2) + ", " + lon.toFixed(2) };
+}
 
 function readSettings() {
 	try {
 		var saved = JSON.parse(localStorage.getItem(SETTINGS_KEY));
+		var loc = saved && saved.loc && isFinite(saved.loc.lat) && isFinite(saved.loc.lon) &&
+			Math.abs(saved.loc.lat) <= 90 && Math.abs(saved.loc.lon) <= 180
+			? { lat: saved.loc.lat, lon: saved.loc.lon, label: typeof saved.loc.label === "string" ? saved.loc.label : "" }
+			: null;
 		return {
 			units: saved && saved.units === "C" ? "C" : "F",
-			theme: saved && THEMES.indexOf(saved.theme) >= 0 ? saved.theme : "classic"
+			theme: saved && THEMES.indexOf(saved.theme) >= 0 ? saved.theme : "classic",
+			battery: saved && BATTERY_MODES.indexOf(saved.battery) >= 0 ? saved.battery : "always",
+			moon: !saved || saved.moon !== false,
+			rain: !saved || saved.rain !== false,
+			btVibe: !!(saved && saved.btVibe === true),
+			btIcon: !saved || saved.btIcon !== false,
+			loc: loc
 		};
 	} catch (e) {
-		return { units: "F", theme: "classic" };
+		return { units: "F", theme: "classic", battery: "always", moon: true, rain: true, btVibe: false, btIcon: true, loc: null };
 	}
+}
+
+function settingsFlags(s) {
+	var flags = BATTERY_MODES.indexOf(s.battery);
+	if (flags < 0) flags = 0;
+	if (!s.moon) flags |= 4;
+	if (!s.rain) flags |= 8;
+	if (s.btVibe) flags |= 16;
+	if (!s.btIcon) flags |= 32;
+	return flags;
 }
 
 function wireNum(value) {
@@ -75,30 +110,33 @@ function wirePayload(data) {
 
 function sendToWatch(data) {
 	var payload = data === null ? null : typeof data === "string" ? data : wirePayload(data);
-	var themeIndex = THEMES.indexOf(readSettings().theme);
-	if (payload !== lastPayload || themeIndex !== lastTheme)
+	var settings = readSettings();
+	var themeIndex = THEMES.indexOf(settings.theme);
+	var flags = settingsFlags(settings);
+	if (payload !== lastPayload || themeIndex !== lastTheme || flags !== lastFlags)
 		sendTries = 0;
 	lastPayload = payload;
 	lastTheme = themeIndex;
+	lastFlags = flags;
 	if (sending)
 		return;
 	sending = true;
 	sendTries += 1;
 	var outgoing = lastPayload;
 	var outgoingTheme = lastTheme;
-	var msg = { THEME: outgoingTheme };
+	var outgoingFlags = lastFlags;
+	var msg = { THEME: outgoingTheme, FLAGS: outgoingFlags };
 	if (outgoing !== null)
 		msg.PAYLOAD = outgoing;
-	// The theme rides along with every payload, so it reaches the watch with the
-	// same retries and needs no message of its own (or goes alone before any payload).
+	// Theme and display flags ride along with every payload (or go alone before any payload).
 	Pebble.sendAppMessage(msg, function () {
 		sending = false;
 		sendTries = 0;
 		if (outgoing !== null && outgoing !== "E")
 			delivered = true;
 		if (outgoing !== "E")
-			writeAck(outgoing, outgoingTheme);
-		if (lastPayload !== outgoing || lastTheme !== outgoingTheme)
+			writeAck(outgoing, outgoingTheme, outgoingFlags);
+		if (lastPayload !== outgoing || lastTheme !== outgoingTheme || lastFlags !== outgoingFlags)
 			sendToWatch(lastPayload);
 	}, function () {
 		sending = false;
@@ -135,15 +173,19 @@ function readAck() {
 		var saved = JSON.parse(localStorage.getItem(ACK_KEY));
 		if (!saved || typeof saved.t !== "number")
 			return null;
-		return { p: saved.p === undefined ? null : saved.p, t: saved.t };
+		return {
+			p: saved.p === undefined ? null : saved.p,
+			t: saved.t,
+			f: typeof saved.f === "number" ? saved.f : 0
+		};
 	} catch (e) {
 		return null;
 	}
 }
 
-function writeAck(payload, themeIndex) {
+function writeAck(payload, themeIndex, flags) {
 	try {
-		localStorage.setItem(ACK_KEY, JSON.stringify({ p: payload, t: themeIndex }));
+		localStorage.setItem(ACK_KEY, JSON.stringify({ p: payload, t: themeIndex, f: flags || 0 }));
 	} catch (e) {}
 }
 
@@ -381,7 +423,14 @@ function readFix(pos, maxAge) {
 // only takes the network fix, and runs GPS only when that fix clearly leaves
 // the cached place beyond its own uncertainty radius.
 function locateThenWeather(light) {
+	var fixed = readSettings().loc;
 	var cache = readCache();
+	if (fixed) {
+		writeLastCheck(Date.now());
+		if (!cache || !samePlace(cache.lat, cache.lon, fixed.lat, fixed.lon) || !light)
+			fetchWeather(fixed.lat, fixed.lon);
+		return;
+	}
 	var published = null;
 	var finished = false;
 	var best = null;
@@ -495,7 +544,13 @@ function locateThenWeather(light) {
 // forecast only needs a cheap check that the phone hasn't moved; a stale one
 // is refetched for the cached place while the new fix comes in.
 function refresh(windowMs) {
+	var fixed = readSettings().loc;
 	var cache = readCache();
+	if (fixed) {
+		if (!cache || !samePlace(cache.lat, cache.lon, fixed.lat, fixed.lon) || !cacheFresh(cache, windowMs))
+			fetchWeather(fixed.lat, fixed.lon);
+		return;
+	}
 	if (cacheFresh(cache, windowMs)) {
 		locateThenWeather(true);
 		return;
@@ -525,25 +580,30 @@ function scheduleMoveCheck() {
 
 function syncOnLaunch(forceReplay) {
 	var cache = readCache();
-	var themeIndex = THEMES.indexOf(readSettings().theme);
+	var settings = readSettings();
+	var themeIndex = THEMES.indexOf(settings.theme);
+	var flags = settingsFlags(settings);
 	if (cache) {
 		var cachedWire = wirePayload(cache);
 		var ack = readAck();
-		if (forceReplay || !ack || ack.p !== cachedWire || ack.t !== themeIndex)
+		if (forceReplay || !ack || ack.p !== cachedWire || ack.t !== themeIndex || ack.f !== flags)
 			sendToWatch(cache);
 		else {
 			lastPayload = cachedWire;
 			lastTheme = themeIndex;
+			lastFlags = flags;
 			delivered = true;
 		}
 	} else if (forceReplay) {
 		sendToWatch(null);
 	} else {
 		var ackOnly = readAck();
-		if (ackOnly && ackOnly.t !== themeIndex)
+		if (ackOnly && (ackOnly.t !== themeIndex || ackOnly.f !== flags))
 			sendToWatch(null);
 	}
-	if (!cacheFresh(cache, LAUNCH_FRESH_MS))
+	if (settings.loc && (!cache || !samePlace(cache.lat, cache.lon, settings.loc.lat, settings.loc.lon)))
+		fetchWeather(settings.loc.lat, settings.loc.lon);
+	else if (!cacheFresh(cache, LAUNCH_FRESH_MS))
 		refresh(LAUNCH_FRESH_MS);
 	else if (Date.now() - readLastCheck() >= RELAUNCH_LOC_MS)
 		locateThenWeather(true);
@@ -566,11 +626,44 @@ Pebble.addEventListener("appmessage", function (e) {
 	refresh(CACHE_FRESH_MS);
 });
 
+function escapeHtml(text) {
+	return String(text || "").replace(/&/g, "&amp;").replace(/</g, "&lt;")
+		.replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
+function geocodeAndFetch(query, nextSettings) {
+	var xhr = new XMLHttpRequest();
+	var url = "https://geocoding-api.open-meteo.com/v1/search?name="
+		+ encodeURIComponent(query) + "&count=1&format=json";
+	xhr.open("GET", url, true);
+	xhr.timeout = 10000;
+	xhr.onload = function () {
+		if (xhr.status < 200 || xhr.status > 299)
+			return;
+		try {
+			var res = JSON.parse(xhr.responseText);
+			var hit = res && Array.isArray(res.results) && res.results[0];
+			if (!hit || !isFinite(hit.latitude) || !isFinite(hit.longitude))
+				return;
+			var label = hit.name + (hit.admin1 ? ", " + hit.admin1 : hit.country_code ? ", " + hit.country_code : "");
+			nextSettings.loc = { lat: hit.latitude, lon: hit.longitude, label: label };
+			try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(nextSettings)); } catch (e) {}
+			fetchWeather(hit.latitude, hit.longitude);
+		} catch (e) {}
+	};
+	xhr.send();
+}
+
 function settingsPage(settings) {
-	function option(name, value, label) {
+	function radio(name, value, label) {
 		return '<label><input type="radio" name="' + name + '" value="' + value + '"'
 			+ (settings[name] === value ? " checked" : "") + '> ' + label + '</label>';
 	}
+	function toggle(id, checked, label) {
+		return '<label><input type="checkbox" id="' + id + '"'
+			+ (checked ? " checked" : "") + '> ' + label + '</label>';
+	}
+	var locVal = settings.loc ? (settings.loc.label || (settings.loc.lat + ", " + settings.loc.lon)) : "";
 	var html = '<!DOCTYPE html><html><head><meta charset="utf-8">'
 		+ '<meta name="viewport" content="width=device-width,initial-scale=1">'
 		+ '<title>Yearlight</title><style>'
@@ -582,16 +675,36 @@ function settingsPage(settings) {
 		+ '.label{margin:20px 4px 8px;color:var(--muted);font-size:13px;text-transform:uppercase;letter-spacing:.04em}'
 		+ '.card{background:var(--card);border-radius:12px;padding:0 16px}'
 		+ '.card label{display:block;padding:14px 0;font-size:18px}.card label+label{border-top:1px solid var(--line)}'
-		+ 'input{width:20px;height:20px;margin:0 10px 0 0;vertical-align:-3px;accent-color:var(--accent)}'
+		+ 'input[type=radio],input[type=checkbox]{width:20px;height:20px;margin:0 10px 0 0;vertical-align:-3px;accent-color:var(--accent)}'
+		+ 'input[type=text]{width:100%;margin:12px 0;padding:10px 12px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);font:16px -apple-system,system-ui,sans-serif}'
+		+ '.hint{margin:6px 4px 0;color:var(--muted);font-size:13px}'
 		+ 'button{display:block;width:100%;margin-top:24px;padding:14px;border:0;border-radius:12px;background:var(--accent);color:#fff;font:600 18px -apple-system,system-ui,sans-serif}'
 		+ '</style></head><body><h1>Yearlight</h1><div class="label">Temperature</div><div class="card">'
-		+ option("units", "F", "Fahrenheit (°F)") + option("units", "C", "Celsius (°C)")
+		+ radio("units", "F", "Fahrenheit (°F)") + radio("units", "C", "Celsius (°C)")
 		+ '</div><div class="label">Theme</div><div class="card">'
-		+ option("theme", "classic", "Classic") + option("theme", "black", "All black") + option("theme", "white", "All white") + option("theme", "gray", "Gray") + option("theme", "black-gray", "Black & gray")
-		+ '</div><button id="save">Save</button><script>'
+		+ radio("theme", "classic", "Classic") + radio("theme", "black", "All black")
+		+ radio("theme", "white", "All white") + radio("theme", "gray", "Gray")
+		+ radio("theme", "black-gray", "Black & gray")
+		+ '</div><div class="label">Battery</div><div class="card">'
+		+ radio("battery", "always", "Always show")
+		+ radio("battery", "low", "Low (≤20%) & charging")
+		+ radio("battery", "off", "Off")
+		+ '</div><div class="label">Display &amp; Alerts</div><div class="card">'
+		+ toggle("moon", settings.moon, "Moon on globe")
+		+ toggle("rain", settings.rain, "Rain on solar ruler")
+		+ toggle("btIcon", settings.btIcon, "Bluetooth disconnect icon")
+		+ toggle("btVibe", settings.btVibe, "Vibrate on disconnect")
+		+ '</div><div class="label">Location (Optional)</div><div class="card">'
+		+ '<input type="text" id="locQuery" placeholder="Auto (GPS / IP) — or city / lat, lon" value="' + escapeHtml(locVal) + '">'
+		+ '</div><div class="hint">Leave blank for automatic GPS/IP location.</div>'
+		+ '<button id="save">Save</button><script>'
 		+ 'function pick(n){return document.querySelector("input[name="+n+"]:checked").value;}'
+		+ 'function chk(id){return document.getElementById(id).checked;}'
 		+ 'document.getElementById("save").onclick=function(){'
-		+ 'location.href="pebblejs://close#"+encodeURIComponent(JSON.stringify({units:pick("units"),theme:pick("theme")}));};'
+		+ 'location.href="pebblejs://close#"+encodeURIComponent(JSON.stringify({'
+		+ 'units:pick("units"),theme:pick("theme"),battery:pick("battery"),'
+		+ 'moon:chk("moon"),rain:chk("rain"),btIcon:chk("btIcon"),btVibe:chk("btVibe"),'
+		+ 'locQuery:document.getElementById("locQuery").value.trim()}));};'
 		+ '</script></body></html>';
 	return "data:text/html;charset=utf-8," + encodeURIComponent(html);
 }
@@ -609,13 +722,49 @@ Pebble.addEventListener("webviewclosed", function (e) {
 	}
 	if (!chosen || (chosen.units !== "C" && chosen.units !== "F"))
 		return;
-	var theme = THEMES.indexOf(chosen.theme) >= 0 ? chosen.theme : readSettings().theme;
+	var prev = readSettings();
+	var next = {
+		units: chosen.units,
+		theme: THEMES.indexOf(chosen.theme) >= 0 ? chosen.theme : prev.theme,
+		battery: BATTERY_MODES.indexOf(chosen.battery) >= 0 ? chosen.battery : prev.battery,
+		moon: typeof chosen.moon === "boolean" ? chosen.moon : prev.moon,
+		rain: typeof chosen.rain === "boolean" ? chosen.rain : prev.rain,
+		btVibe: typeof chosen.btVibe === "boolean" ? chosen.btVibe : prev.btVibe,
+		btIcon: typeof chosen.btIcon === "boolean" ? chosen.btIcon : prev.btIcon,
+		loc: prev.loc
+	};
+	var locChanged = false;
+	var geocodeQuery = null;
+	if (typeof chosen.locQuery === "string") {
+		var q = chosen.locQuery.trim();
+		if (!q) {
+			if (prev.loc) {
+				next.loc = null;
+				locChanged = true;
+			}
+		} else {
+			var prevLabel = prev.loc ? (prev.loc.label || (prev.loc.lat + ", " + prev.loc.lon)) : "";
+			if (q !== prevLabel) {
+				var coords = parseFixedCoords(q);
+				if (coords) {
+					next.loc = coords;
+					locChanged = true;
+				} else {
+					geocodeQuery = q;
+				}
+			}
+		}
+	}
 	try {
-		localStorage.setItem(SETTINGS_KEY, JSON.stringify({ units: chosen.units, theme: theme }));
+		localStorage.setItem(SETTINGS_KEY, JSON.stringify(next));
 	} catch (err) {}
 	var cache = readCache();
 	if (cache)
 		sendToWatch(cache);
 	else
 		sendToWatch(lastPayload);
+	if (geocodeQuery)
+		geocodeAndFetch(geocodeQuery, next);
+	else if (locChanged)
+		refresh(0);
 });

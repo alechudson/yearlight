@@ -2,7 +2,7 @@
   "name": "yearlight",
   "author": "Alec Hudson",
   "license": "MIT",
-  "version": "1.2.1",
+  "version": "2.0.0",
   "keywords": [
     "pebble-app"
   ],
@@ -14,7 +14,11 @@
     "sdkVersion": "3",
     "enableMultiJS": true,
     "targetPlatforms": [
+      "basalt",
+      "chalk",
+      "diorite",
       "emery",
+      "flint",
       "gabbro"
     ],
     "watchapp": {
@@ -31,18 +35,26 @@
         "parameters": {
           "domains": [
             "api.open-meteo.com",
+            "geocoding-api.open-meteo.com",
             "get.geojs.io"
           ]
         }
       }
     ],
     "messageKeys": [
-    "PAYLOAD",
-    "CMD",
-    "THEME"
+      "PAYLOAD",
+      "CMD",
+      "THEME",
+      "FLAGS"
     ],
     "resources": {
-      "media": []
+      "media": [
+        {
+          "type": "raw",
+          "name": "WORLD_MASK",
+          "file": "worldmask.bin"
+        }
+      ]
     }
   }
 }

@@ -1,21 +1,24 @@
 # Yearlight
 
-A Pebble Time 2 and Pebble Round 2 watchface: sunlight moving across a location-centered globe,
-with a large clock, date, local weather, and a day/night progress ruler.
+A native C Pebble watchface: sunlight and the Moon moving across a location-centered
+1 px globe (Natural Earth 1:50m), with year stars, sky battery indicator, large clock,
+date, local weather, and a day/night progress ruler with rain forecast spans.
 
 **[Get it on the Pebble Appstore](https://apps.repebble.com/d58b889bab2c41cdb5a1b267)**
 
 Bug reports and ideas are welcome in [Issues](https://github.com/alechudson/yearlight/issues).
 
-The **Daylight** layout keeps the globe and year stars unchanged:
-- Black ruler and marker: sunrise → sunset.
-- Black ruler and crescent marker: sunset → next sunrise, continuing across midnight.
-- The endpoint labels switch with the phase and use the forecast location's time offset.
-- Time follows the watch's 12/24-hour setting; temperatures are Fahrenheit.
-- `!` marks stale weather. Missing solar endpoints leave the ruler unfilled with `--:--` labels.
+### What it shows
 
-The phone requests yesterday through tomorrow's solar events, so a
-fresh launch before dawn can locate the start of the night without guessing.
+- **1 px location-centered globe:** Natural Earth 1:50m (`400×200`) coastlines projected with integer fixed-point math, shaded per pixel (dithered on 1-bit B&W screens), with your location pin, sub-solar Sun marker, and sub-lunar Moon marker. Land bits for the current place are checksummed and persisted across relaunches.
+- **Year stars & sky indicators:** One star lights per day of the year (four season stars in accent color), with a battery glyph + percentage in the sky (quiet until ≤ 20% or charging) and a subtle Bluetooth-disconnected indicator.
+- **Solar progress ruler & rain forecast:** A 1 px hairline tracks sunrise → sunset or sunset → next sunrise across midnight. Forecast wet hours thicken to 3 px bars in the same ink, with the now-dot and its paper halo drawn on top.
+- **Settings (phone app):** Fahrenheit/Celsius, 5 themes (Classic, All black, All white, Gray, Black & gray), battery visibility (`Always` / `Low & charging` / `Off`), toggles for Moon, rain ruler, BT disconnect icon, and BT disconnect vibration (respects Quiet Time), plus optional fixed city or `lat, lon` override.
+- `!` marks stale weather (≥ 2 h). Missing solar endpoints leave the ruler unfilled with `--:--` labels.
+
+The phone requests yesterday through tomorrow's solar events and hourly precipitation,
+so a fresh launch before dawn can locate the start of the night and show upcoming rain
+without guessing.
 
 No branding chrome — just the planet, the time, and the sky where you are.
 
@@ -36,65 +39,63 @@ pebble clean && pebble publish --is-published --no-gif-all-platforms \
 version. `--no-gif-all-platforms` keeps the time-lapse GIF on the listing instead
 of replacing it with a one-minute capture.
 
-### Rebuild the listing GIFs
+### Store preview GIFs
 
-`store/yearlight-emery.gif` is 200 × 228. `store/yearlight-gabbro.gif` is 260 × 260. Each one is a London day, 0.7 seconds a frame, looping. The sun and the day/night ruler move from pre-dawn through sunrise, morning, noon, afternoon, sunset, dusk, and night. Themes stay for two frames each, in order: classic, black, white, gray, black-gray.
-
-`scripts/make-store-gif.sh` installs the face on the emulator, puts the phone in London, and saves each theme from the phone settings page. On these boards `pebble emu-set-time` does not move the face, because the face follows the clock inside the emulator. The script sets that clock and restarts the emulator for each frame. The frames use yesterday's date, which keeps the forecast from being marked stale while the clock steps through the day.
-
-You need the Pebble SDK, Node, Chrome, ffmpeg, and libfaketime. From the repository root:
-
-```sh
-./scripts/make-store-gif.sh
-```
-
-The appstore accepts a PNG, JPEG, or GIF up to 4.4 MB. The script keeps each GIF under 1 MB. The palette is taken from the screenshots, so the captured theme colors are not shifted again.
+`store/yearlight-emery.gif` (200 × 228) and `store/yearlight-gabbro.gif` (260 × 260)
+show all five themes (Classic, All black, All white, Gray, Black & gray) with the
+1 px 1:50m globe, Moon/Sun markers, battery indicator, and rain-on-the-ruler.
 
 ## Building & running
 
 ```sh
-pebble build                          # build for all targetPlatforms
+pebble build                          # build for all 6 targetPlatforms
 pebble install --emulator emery       # install on the emery emulator
 pebble install --phone <ip>           # install to a paired phone
 ```
 
 ## Target platforms
 
-Targets **emery** (Pebble Time 2, 200 × 228) and **gabbro** (Pebble Round 2,
-260 × 260). The round layout keeps the same sky-over-HUD stack with a larger
-globe, HUD rows inset from the curved edge, and the year stars remapped into the
-round sky. Platforms without Moddable XS (including the original Time Round,
-chalk) are not supported.
+Built as a native Pebble C app (~43–45 KB RAM footprint; 10 KB world mask loaded from
+flash only on location change):
+
+- **emery** (Pebble Time 2, 200 × 228, color)
+- **gabbro** (Pebble Round 2, 260 × 260, color round)
+- **basalt** (Pebble Time / Time Steel, 144 × 168, color)
+- **chalk** (Pebble Time Round, 180 × 180, color round)
+- **diorite** (Pebble 2, 144 × 168, 1-bit B&W dithered)
+- **flint** (Pebble 2 Duo, 144 × 168, 1-bit B&W dithered)
 
 ```sh
 pebble install --emulator gabbro
-pebble screenshot --no-open --emulator gabbro screenshot_gabbro.png
+pebble screenshot --emulator gabbro screenshot_gabbro.png
 ```
 
 ## Stability checks
 
 ```sh
-node --test tests/*.cjs       # deterministic host-side regressions
-pebble build                 # compile the actual Moddable/Emery bundle
+node --test tests/*.cjs       # C99 core + phone pkjs test suite
+pebble build                  # compile all 6 platform binaries + pkjs bundle
 pebble install --emulator emery
-pebble screenshot --no-open --emulator emery screenshot_emery.png
+pebble screenshot --emulator emery screenshot_emery.png
 ```
 
-Host-side tests exercise the watch JavaScript with mocked hardware boundaries;
-they do not replace an emulator run or paired-phone testing. Before treating a
-build as a daily-driver release, test location permission denial, Bluetooth
-reconnection, a day rollover, and battery use on a real watch. The solar shading
-is an approximation, not a navigation or astronomical instrument.
+Host-side tests exercise the C99 core (`src/c/yearlight_core.c`) and phone JS
+(`src/pkjs/index.js`); they do not replace emulator runs or paired-phone testing.
+The solar and lunar positions are approximations, not navigation or astronomical instruments.
 
 ## Project layout
 
 ```
-src/c/mdbl.c                   C glue around the Moddable runtime
-src/embeddedjs/main.js         JavaScript that runs on the watch
-src/embeddedjs/manifest.json   Moddable manifest
-src/pkjs/index.js              PebbleKit JS (phone-side) code
-package.json                   Project metadata (UUID, platforms, resources)
-wscript                        Build rules — usually no need to edit
+src/c/main.c                   Pebble watchface UI, framebuffer renderer, and services
+src/c/yearlight_core.c         Pure C99 solar/lunar math, 1 px globe, CSV/rain parser, persist chunks
+src/c/yearlight_core.h         Core types, preference flags, and declarations
+src/c/assets.h                 Per-platform star tables, weather/moon icons, mask hash
+src/c/worldmask.c              Host-test 400×200 Natural Earth 1:50m land mask
+resources/worldmask.bin        Flash resource 400×200 Natural Earth 1:50m land mask
+src/pkjs/index.js              PebbleKit JS: Open-Meteo fetch, rain spans, settings, geocoding
+scripts/gen_globe.py           Natural Earth 1:50m rasterizer -> worldmask.c + worldmask.bin
+package.json                   Project metadata (UUID, platforms, permissions, resources)
+wscript                        Build rules
 ```
 
 ## Documentation
@@ -105,6 +106,6 @@ Full SDK docs and tutorials: <https://developer.repebble.com>
 
 Inspired by Ren Gianforte's [Day and Night Earth](https://apps.repebble.com/day-and-night-earth-watchface_530bd23d3add7beccc0001e3) watchface ([source](https://github.com/rengianforte/pebble-day-night)). This is a separate implementation, not a fork.
 
-[Weather data by Open-Meteo.com](https://open-meteo.com/) (CC BY 4.0). Globe geography is made with [Natural Earth](https://www.naturalearthdata.com/). Solar position follows [NOAA GML](https://gml.noaa.gov/grad/solcalc/) calculations.
+[Weather data by Open-Meteo.com](https://open-meteo.com/) (CC BY 4.0). Globe geography is made with [Natural Earth](https://www.naturalearthdata.com/) 1:50m. Solar position follows [NOAA GML](https://gml.noaa.gov/grad/solcalc/) calculations; lunar coordinates follow Meeus, *Astronomical Algorithms* (ch. 47).
 
-Full notices are in [CREDITS.md](CREDITS.md).
+Full notices and contributors are in [CREDITS.md](CREDITS.md).

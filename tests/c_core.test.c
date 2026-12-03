@@ -240,6 +240,7 @@ static void test_land_persist_chunks(void) {
   yl_globe_geom_init(&geoms[1], 260, 150, 130, 78, 70);
   uint32_t mhash = yl_world_mask_hash(YL_WORLD_MASK, sizeof(YL_WORLD_MASK));
   CHECK(mhash != 0, "mask hash non-zero");
+  CHECK(mhash == YL_WORLD_MASK_HASH, "compile-time YL_WORLD_MASK_HASH matches runtime hash");
   CHECK(sizeof(YlLandHead) <= 256, "YlLandHead fits in 1 Persist key");
 
   for (int gi = 0; gi < 2; gi++) {
@@ -377,6 +378,23 @@ static void test_stars(void) {
       int dx = gx - YL_STAR_GABBRO_X[j];
       int dy = gy - YL_STAR_GABBRO_Y[j];
       CHECK(dx * dx + dy * dy >= 16, "Gabbro stars >= 4px apart");
+    }
+
+    // 144x168 rect (basalt/diorite/flint) bounds
+    int rx = YL_STAR_RECT144_X[i], ry = YL_STAR_RECT144_Y[i];
+    CHECK(rx >= 2 && rx <= 141 && ry >= 2 && ry <= 91, "144x168 star inside sky");
+    double rdx = rx + 0.5 - 72.0, rdy = ry + 0.5 - 47.0;
+    CHECK(rdx * rdx + rdy * rdy > 47.0 * 47.0, "144x168 star off globe");
+
+    // Chalk (180x180 round) bounds
+    int cx = YL_STAR_CHALK_X[i], cy = YL_STAR_CHALK_Y[i];
+    CHECK(cy + 1 < 96, "Chalk star above HUD");
+    double cdx = cx + 0.5 - 90.0, cdy = cy + 0.5 - 50.0;
+    CHECK(cdx * cdx + cdy * cdy > 46.0 * 46.0, "Chalk star off globe");
+    for (int k = 0; k < 4; k++) {
+      double px = cx + (k & 1 ? 1 : -1) + 0.5 - 90.0;
+      double py = cy + (k & 2 ? 1 : -1) + 0.5 - 90.0;
+      CHECK(px * px + py * py <= 90.0 * 90.0, "Chalk star inside circle");
     }
   }
 

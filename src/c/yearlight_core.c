@@ -211,13 +211,18 @@ void yl_moon_at(int64_t unix_sec, double *out_lon, double *out_lat) {
   const double beta = (5.128 * sin(f) + 0.281 * sin(mp + f) + 0.278 * sin(mp - f) +
                        0.173 * sin(2.0 * d - f)) * YL_RAD;
   const double tilt = (23.439 - 0.0000004 * n) * YL_RAD;
-  const double ra = atan2(sin(lambda) * cos(tilt) - tan(beta) * sin(tilt), cos(lambda)) / YL_RAD;
+  const double sin_b = sin(beta);
+  const double cos_b = cos(beta);
+  const double sin_t = sin(tilt);
+  const double cos_t = cos(tilt);
+  const double sin_l = sin(lambda);
+  const double ra = atan2(sin_l * cos_t - (sin_b / cos_b) * sin_t, cos(lambda)) / YL_RAD;
   const double gmst = 280.46061837 + 360.98564736629 * n;
   double wrapped = fmod(fmod(ra - gmst, 360.0) + 540.0, 360.0);
   if (wrapped < 0.0)
     wrapped += 360.0;
   *out_lon = wrapped - 180.0;
-  *out_lat = asin(sin(beta) * cos(tilt) + cos(beta) * sin(tilt) * sin(lambda)) / YL_RAD;
+  *out_lat = asin(sin_b * cos_t + cos_b * sin_t * sin_l) / YL_RAD;
 }
 
 bool yl_is_night_lon_lat(double lon, double lat, const YlSun *sun) {

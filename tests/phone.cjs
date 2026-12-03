@@ -421,7 +421,9 @@ test('the theme rides along with every payload, classic by default', () => {
 test('choosing a theme saves it with the units and resends to the watch', () => {
   const h = loadPkjs({store: {wx2: JSON.stringify(CACHED)}});
   h.listeners.webviewclosed({response: encodeURIComponent(JSON.stringify({units: 'C', theme: 'white'}))});
-  assert.deepEqual(JSON.parse(h.store.get('cfg1')), {units: 'C', theme: 'white'});
+  const saved = JSON.parse(h.store.get('cfg1'));
+  assert.equal(saved.units, 'C');
+  assert.equal(saved.theme, 'white');
   assert.equal(h.sent[0].dict.THEME, 2);
   h.sent[0].ok();
   h.listeners.showConfiguration();
@@ -437,7 +439,9 @@ test('choosing Gray is on the settings page and sends theme 3', () => {
   assert.match(page, /value="gray"/);
   assert.match(page, /> Gray</);
   h.listeners.webviewclosed({response: encodeURIComponent(JSON.stringify({units: 'F', theme: 'gray'}))});
-  assert.deepEqual(JSON.parse(h.store.get('cfg1')), {units: 'F', theme: 'gray'});
+  const saved = JSON.parse(h.store.get('cfg1'));
+  assert.equal(saved.units, 'F');
+  assert.equal(saved.theme, 'gray');
   assert.equal(h.sent[0].dict.THEME, 3);
 });
 
@@ -449,7 +453,9 @@ test('choosing Black & gray is on the settings page and sends theme 4', () => {
   assert.match(page, /value="black-gray"/);
   assert.match(page, /> Black & gray</);
   h.listeners.webviewclosed({response: encodeURIComponent(JSON.stringify({units: 'F', theme: 'black-gray'}))});
-  assert.deepEqual(JSON.parse(h.store.get('cfg1')), {units: 'F', theme: 'black-gray'});
+  const saved = JSON.parse(h.store.get('cfg1'));
+  assert.equal(saved.units, 'F');
+  assert.equal(saved.theme, 'black-gray');
   assert.equal(h.sent[0].dict.THEME, 4);
 });
 
@@ -587,7 +593,7 @@ test('pkjs sends theme-only update when settings are saved offline before any fo
   const h = loadPkjs();
   h.listeners.webviewclosed({response: encodeURIComponent(JSON.stringify({units: 'F', theme: 'black'}))});
   assert.equal(h.sent.length, 1);
-  assert.deepEqual({...h.sent[0].dict}, {THEME: 1});
+  assert.deepEqual({...h.sent[0].dict}, {THEME: 1, FLAGS: 0});
 });
 
 test('pkjs samePlace wraps across the antimeridian', () => {
@@ -642,4 +648,48 @@ test('pkjs joins rain gaps <= 45 min and caps at 8 spans', () => {
   }
   const capped = vm.runInContext(`extractRainSpans(${JSON.stringify({time: times, precipitation: precip})})`, h.context);
   assert.equal(capped.length, 8);
+});
+
+test('pkjs packs display & alert toggles into FLAGS and resends when flags change', () => {
+  const h = loadPkjs({store: {wx2: JSON.stringify(CACHED)}});
+  h.listeners.webviewclosed({response: encodeURIComponent(JSON.stringify({
+    units: 'F', theme: 'classic', battery: 'low', moon: false, rain: false, btVibe: true, btIcon: false,
+  }))});
+  // low=1 | hide_moon=4 | hide_rain=8 | bt_vibe=16 | hide_bt_icon=32 = 61
+  assert.equal(h.sent[0].dict.FLAGS, 61);
+  h.sent[0].ok();
+  // Toggling everything back to default sends FLAGS: 0 even though THEME/PAYLOAD are unchanged.
+  h.listeners.webviewclosed({response: encodeURIComponent(JSON.stringify({
+    units: 'F', theme: 'classic', battery: 'always', moon: true, rain: true, btVibe: false, btIcon: true,
+  }))});
+  assert.equal(h.sent.length, 2);
+  assert.equal(h.sent[1].dict.FLAGS, 0);
+});
+
+test('pkjs fixed location skips GPS and geocodes city names', () => {
+  const geo = recordingGeo();
+  const h = loadPkjs({geo});
+  // Direct coordinates in settings
+  h.listeners.webviewclosed({response: encodeURIComponent(JSON.stringify({
+    units: 'F', theme: 'classic', locQuery: '35.68, 139.65',
+  }))});
+  assert.equal(geo.calls.length, 0, 'fixed coordinates skip GPS');
+  assert.equal(h.xhrs.length, 1);
+  assert.equal(new URL(h.xhrs[0].url).searchParams.get('latitude'), '35.68');
+  assert.equal(new URL(h.xhrs[0].url).searchParams.get('longitude'), '139.65');
+
+  // City name in settings triggers Open-Meteo geocoding then weather fetch
+  h.listeners.webviewclosed({response: encodeURIComponent(JSON.stringify({
+    units: 'F', theme: 'classic', locQuery: 'Reykjavik',
+  }))});
+  assert.equal(h.xhrs.length, 2);
+  assert.equal(new URL(h.xhrs[1].url).hostname, 'geocoding-api.open-meteo.com');
+  h.xhrs[1].status = 200;
+  h.xhrs[1].responseText = JSON.stringify({
+    results: [{name: 'Reykjavik', country_code: 'IS', latitude: 64.1466, longitude: -21.9426}],
+  });
+  h.xhrs[1].onload();
+  assert.equal(h.xhrs.length, 3);
+  assert.equal(new URL(h.xhrs[2].url).searchParams.get('latitude'), '64.1466');
+  assert.equal(JSON.parse(h.store.get('cfg1')).loc.label, 'Reykjavik, IS');
 });

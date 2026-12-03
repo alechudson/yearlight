@@ -12,6 +12,16 @@
 #define YL_LAND_CHUNK_BYTES 240
 #define YL_MAX_RAIN_SPANS 8
 
+// User display/behavior preference flags (0 = all defaults enabled).
+#define YL_FLAG_BAT_MASK     0x03  // 0=always, 1=low/charging only, 2=off
+#define YL_FLAG_BAT_ALWAYS   0x00
+#define YL_FLAG_BAT_LOW_ONLY 0x01
+#define YL_FLAG_BAT_OFF      0x02
+#define YL_FLAG_HIDE_MOON    0x04
+#define YL_FLAG_HIDE_RAIN    0x08
+#define YL_FLAG_BT_VIBE      0x10
+#define YL_FLAG_HIDE_BT_ICON 0x20
+
 typedef enum {
   YL_ICON_NONE = -1,
   YL_ICON_CLEAR = 0,

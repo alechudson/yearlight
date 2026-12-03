@@ -1,11 +1,12 @@
 #include <pebble.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "assets.h"
 #include "yearlight_core.h"
 
-#if defined(PBL_ROUND)
+#if defined(PBL_ROUND) && PBL_DISPLAY_WIDTH == 260
   #define MAP_W 260
   #define MAP_H 150
   #define GLOBE_CX 130
@@ -20,9 +21,24 @@
   #define STAR_X YL_STAR_GABBRO_X
   #define STAR_Y YL_STAR_GABBRO_Y
   #define MAX_LAND_BYTES 2450
+  #define BATTERY_STACKED 0
   #define BATTERY_RIGHT 249
   #define BATTERY_TOP 102
-#else
+  #define BT_X 14
+  #define BT_Y 102
+  #define TIME_FONT_KEY FONT_KEY_BITHAM_42_BOLD
+  #define TIME_TOP_OFFSET 8
+  #define TIME_STRIP_Y_OFF 3
+  #define TIME_STRIP_H 32
+  #define PERIOD_Y_OFF 20
+  #define DATE_FONT_KEY FONT_KEY_GOTHIC_18_BOLD
+  #define DATE_Y_OFF 3
+  #define MOON_SCALE_2X 1
+  #define MOON_Y_OFF 3
+  #define ICON_Y_OFF 3
+  #define ICON_GAP 22
+  #define COMPACT_SOLAR_LABELS 0
+#elif !defined(PBL_ROUND) && PBL_DISPLAY_WIDTH == 200
   #define MAP_W 200
   #define MAP_H 132
   #define GLOBE_CX 100
@@ -37,8 +53,88 @@
   #define STAR_X YL_STAR_EMERY_X
   #define STAR_Y YL_STAR_EMERY_Y
   #define MAX_LAND_BYTES 2048
+  #define BATTERY_STACKED 0
   #define BATTERY_RIGHT (MAP_W - CAPTION_INSET)
   #define BATTERY_TOP 6
+  #define BT_X 9
+  #define BT_Y 6
+  #define TIME_FONT_KEY FONT_KEY_BITHAM_42_BOLD
+  #define TIME_TOP_OFFSET 8
+  #define TIME_STRIP_Y_OFF 3
+  #define TIME_STRIP_H 32
+  #define PERIOD_Y_OFF 20
+  #define DATE_FONT_KEY FONT_KEY_GOTHIC_18_BOLD
+  #define DATE_Y_OFF 3
+  #define MOON_SCALE_2X 1
+  #define MOON_Y_OFF 3
+  #define ICON_Y_OFF 3
+  #define ICON_GAP 22
+  #define COMPACT_SOLAR_LABELS 0
+#elif defined(PBL_ROUND) && PBL_DISPLAY_WIDTH == 180
+  #define MAP_W 180
+  #define MAP_H 96
+  #define GLOBE_CX 90
+  #define GLOBE_CY 50
+  #define GLOBE_R 44
+  #define CAPTION_Y 125
+  #define CAPTION_INSET 20
+  #define RULER_Y 145
+  #define SOLAR_LABEL_Y 149
+  #define SOLAR_INSET 30
+  #define SOLAR_LABEL_INSET 36
+  #define STAR_X YL_STAR_CHALK_X
+  #define STAR_Y YL_STAR_CHALK_Y
+  #define MAX_LAND_BYTES 1024
+  #define BATTERY_STACKED 1
+  #define BATTERY_RIGHT 170
+  #define BATTERY_TOP 66
+  #define BT_X 14
+  #define BT_Y 72
+  #define TIME_FONT_KEY FONT_KEY_BITHAM_30_BLACK
+  #define TIME_TOP_OFFSET 5
+  #define TIME_STRIP_Y_OFF 2
+  #define TIME_STRIP_H 25
+  #define PERIOD_Y_OFF 13
+  #define DATE_FONT_KEY FONT_KEY_GOTHIC_14_BOLD
+  #define DATE_Y_OFF 2
+  #define MOON_SCALE_2X 0
+  #define MOON_Y_OFF 4
+  #define ICON_Y_OFF 0
+  #define ICON_GAP 19
+  #define COMPACT_SOLAR_LABELS 1
+#else
+  // 144x168 rectangular watches: basalt (Time/Steel), diorite (Pebble 2), flint (Pebble 2 Duo).
+  #define MAP_W 144
+  #define MAP_H 94
+  #define GLOBE_CX 72
+  #define GLOBE_CY 47
+  #define GLOBE_R 45
+  #define CAPTION_Y 125
+  #define CAPTION_INSET 4
+  #define RULER_Y 146
+  #define SOLAR_LABEL_Y 150
+  #define SOLAR_INSET 6
+  #define SOLAR_LABEL_INSET 4
+  #define STAR_X YL_STAR_RECT144_X
+  #define STAR_Y YL_STAR_RECT144_Y
+  #define MAX_LAND_BYTES 1024
+  #define BATTERY_STACKED 1
+  #define BATTERY_RIGHT 140
+  #define BATTERY_TOP 3
+  #define BT_X 4
+  #define BT_Y 4
+  #define TIME_FONT_KEY FONT_KEY_BITHAM_30_BLACK
+  #define TIME_TOP_OFFSET 5
+  #define TIME_STRIP_Y_OFF 2
+  #define TIME_STRIP_H 25
+  #define PERIOD_Y_OFF 13
+  #define DATE_FONT_KEY FONT_KEY_GOTHIC_14_BOLD
+  #define DATE_Y_OFF 2
+  #define MOON_SCALE_2X 0
+  #define MOON_Y_OFF 4
+  #define ICON_Y_OFF 0
+  #define ICON_GAP 19
+  #define COMPACT_SOLAR_LABELS 0
 #endif
 
 #define CLOCK_H (CAPTION_Y - MAP_H)
@@ -49,13 +145,17 @@
 #define BATTERY_BODY_H 7
 #define BATTERY_W (BATTERY_BODY_W + 2)
 #define BATTERY_GAP 3
+#define BATTERY_STACK_GAP 2
 #define BATTERY_DIGIT_H 9
 #define PERCENT_W 5
 #define PERCENT_H 7
+#define BT_ICON_W 8
+#define BT_ICON_H 9
 
 #define PERSIST_KEY_THEME 1
 #define PERSIST_KEY_WX 2
 #define PERSIST_KEY_LAND_META 3
+#define PERSIST_KEY_FLAGS 4
 #define PERSIST_KEY_LAND_BASE 10
 
 typedef struct {
@@ -79,8 +179,14 @@ static const uint8_t YL_PERCENT_SIGN[PERCENT_H] = {
   0x19, 0x19, 0x02, 0x04, 0x08, 0x13, 0x13
 };
 
+// 8x9 disconnected Bluetooth indicator (5x9 rune + 3x3 'x').
+static const uint8_t YL_BT_OFF_ICON[BT_ICON_H] = {
+  0x20, 0x30, 0xa8, 0x70, 0x20, 0x75, 0xaa, 0x35, 0x20
+};
+
 static YlTheme s_themes[5];
 static int s_theme_idx = 0;
+static uint32_t s_flags = 0;
 
 static Window *s_window;
 static Layer *s_layer;
@@ -94,7 +200,6 @@ static double s_land_lon = 0.0;
 static double s_land_lat = 0.0;
 static bool s_land_valid = false;
 static bool s_land_unsaved = false;
-static uint32_t s_mask_hash = 0;
 
 static YlPersistWx s_wx;
 static YlPersistWx s_persisted_wx;
@@ -112,18 +217,27 @@ static int32_t s_g_lat_e4 = 99990000;
 static int64_t s_g_step = -1;
 static int s_g_stars = -1;
 static int s_g_theme = -1;
+static bool s_g_show_moon = true;
 static int16_t s_g_sun_x = -1;
 static int16_t s_g_sun_y = -1;
 static int16_t s_g_moon_x = -1;
 static int16_t s_g_moon_y = -1;
 
-// Cached battery draw state.
+// Cached battery & BT draw state.
 static BatteryChargeState s_battery;
 static bool s_bat_valid = false;
+static bool s_bat_shown = false;
 static int s_bat_percent = -1;
 static bool s_bat_charging = false;
 static int s_bat_theme = -1;
 static int16_t s_bat_clear_x = 0;
+static int16_t s_bat_clear_w = 0;
+static int16_t s_bat_clear_h = 0;
+
+static bool s_bt_connected = true;
+static bool s_bt_valid = false;
+static bool s_bt_shown = false;
+static int s_bt_theme = -1;
 
 // Cached minute/HUD draw state.
 static int s_d_day_key = -1;
@@ -144,6 +258,7 @@ static int s_h_mood = -2;
 static int s_h_moon = -1;
 static int16_t s_h_ruler_x = -1;
 static uint32_t s_h_rain_hash = 0;
+static bool s_h_show_rain = true;
 static char s_h_start_text[16];
 static char s_h_end_text[16];
 static int s_h_time_key = -1;
@@ -164,27 +279,31 @@ static AppTimer *s_fail_timer = NULL;
 static AppTimer *s_land_save_timer = NULL;
 
 static void init_themes(void) {
+#if defined(PBL_COLOR)
   s_themes[0] = (YlTheme){ GColorBlack, GColorWhite, GColorBlack, GColorDarkGray, GColorWhite, GColorCyan, GColorLightGray };
   s_themes[1] = (YlTheme){ GColorBlack, GColorBlack, GColorWhite, GColorLightGray, GColorWhite, GColorCyan, GColorLightGray };
   s_themes[2] = (YlTheme){ GColorWhite, GColorWhite, GColorBlack, GColorDarkGray, GColorBlack, GColorDukeBlue, GColorDarkGray };
   s_themes[3] = (YlTheme){ GColorDarkGray, GColorDarkGray, GColorWhite, GColorWhite, GColorWhite, GColorCyan, GColorLightGray };
   s_themes[4] = (YlTheme){ GColorBlack, GColorDarkGray, GColorWhite, GColorWhite, GColorWhite, GColorCyan, GColorLightGray };
+#else
+  // 1-bit B&W watches (diorite / flint): Classic, All Black, All White; Gray themes fall back cleanly.
+  s_themes[0] = (YlTheme){ GColorBlack, GColorWhite, GColorBlack, GColorBlack, GColorWhite, GColorWhite, GColorWhite };
+  s_themes[1] = (YlTheme){ GColorBlack, GColorBlack, GColorWhite, GColorWhite, GColorWhite, GColorWhite, GColorWhite };
+  s_themes[2] = (YlTheme){ GColorWhite, GColorWhite, GColorBlack, GColorBlack, GColorBlack, GColorBlack, GColorBlack };
+  s_themes[3] = s_themes[1];
+  s_themes[4] = s_themes[0];
+#endif
 }
 
 static int32_t deg_to_e4(double d) {
   return (int32_t)llround(d * 10000.0);
 }
 
-static uint32_t get_mask_hash(void) {
-  if (!s_mask_hash)
-    s_mask_hash = yl_world_mask_hash(YL_WORLD_MASK, sizeof(YL_WORLD_MASK));
-  return s_mask_hash;
-}
-
 static void invalidate_all(void) {
   s_force_full = true;
   s_g_step = -1;
   s_bat_valid = false;
+  s_bt_valid = false;
   s_h_valid = false;
   s_h_time_key = -1;
 }
@@ -215,7 +334,7 @@ static bool persist_write_cb(uint32_t key, const void *buf, size_t len, void *ct
 }
 
 static bool load_land_cache(double lon, double lat) {
-  if (!yl_land_load_chunks(&s_geom, lon, lat, get_mask_hash(),
+  if (!yl_land_load_chunks(&s_geom, lon, lat, YL_WORLD_MASK_HASH,
                            PERSIST_KEY_LAND_META, PERSIST_KEY_LAND_BASE,
                            persist_read_cb, NULL, s_land_bits))
     return false;
@@ -231,7 +350,7 @@ static void land_save_timer_cb(void *data) {
   s_land_save_timer = NULL;
   if (!s_land_valid || !s_land_unsaved || !s_wx.has_loc)
     return;
-  if (yl_land_save_chunks(&s_geom, s_land_bits, s_land_lon, s_land_lat, get_mask_hash(),
+  if (yl_land_save_chunks(&s_geom, s_land_bits, s_land_lon, s_land_lat, YL_WORLD_MASK_HASH,
                           PERSIST_KEY_LAND_META, PERSIST_KEY_LAND_BASE,
                           persist_write_cb, NULL)) {
     s_land_unsaved = false;
@@ -243,6 +362,22 @@ static void schedule_land_save(void) {
   if (!s_land_valid || !s_land_unsaved || !s_wx.has_loc || s_land_save_timer)
     return;
   s_land_save_timer = app_timer_register(1000, land_save_timer_cb, NULL);
+}
+
+static bool compute_land_from_resource(double lon, double lat) {
+  uint8_t *mask = malloc(YL_MASK_BYTES);
+  if (!mask) {
+    memset(s_land_bits, 0, s_geom.land_bytes);
+    return false;
+  }
+  ResHandle rh = resource_get_handle(RESOURCE_ID_WORLD_MASK);
+  size_t got = resource_load(rh, mask, YL_MASK_BYTES);
+  if (got == YL_MASK_BYTES)
+    yl_cache_land(&s_geom, mask, lon, lat, s_land_bits);
+  else
+    memset(s_land_bits, 0, s_geom.land_bytes);
+  free(mask);
+  return got == YL_MASK_BYTES;
 }
 
 static bool wx_content_equal(const YlPersistWx *a, const YlPersistWx *b) {
@@ -305,6 +440,7 @@ static void request_sync_if_cold(void) {
 }
 
 // Fast direct framebuffer rectangle fill for sky, globe, stars, sun, moon, and pin.
+#if defined(PBL_COLOR)
 static inline void fb_fill_rect(GBitmap *fb, int16_t x, int16_t y, int16_t w, int16_t h, GColor color) {
   if (w <= 0 || h <= 0)
     return;
@@ -320,9 +456,34 @@ static inline void fb_fill_rect(GBitmap *fb, int16_t x, int16_t y, int16_t w, in
       memset(info.data + rx0, c, (size_t)(rx1 - rx0 + 1));
   }
 }
+#else
+static inline void fb_set_px_bw(uint8_t *row_data, int16_t x, bool white) {
+  if (white)
+    row_data[x >> 3] |= (uint8_t)(1u << (x & 7));
+  else
+    row_data[x >> 3] &= (uint8_t)~(1u << (x & 7));
+}
+
+static inline void fb_fill_rect(GBitmap *fb, int16_t x, int16_t y, int16_t w, int16_t h, GColor color) {
+  if (w <= 0 || h <= 0)
+    return;
+  int16_t y0 = y < 0 ? 0 : y;
+  int16_t y1 = y + h;
+  if (y1 > MAP_H) y1 = MAP_H;
+  bool white = gcolor_equal(color, GColorWhite);
+  for (int16_t row = y0; row < y1; row++) {
+    GBitmapDataRowInfo info = gbitmap_get_data_row_info(fb, row);
+    int16_t rx0 = x > info.min_x ? x : info.min_x;
+    int16_t rx1 = (x + w - 1) < info.max_x ? (x + w - 1) : info.max_x;
+    for (int16_t px = rx0; px <= rx1; px++)
+      fb_set_px_bw(info.data, px, white);
+  }
+}
+#endif
 
 static void fb_draw_globe_span(GBitmap *fb, int16_t y, int32_t row, int16_t x_from, int16_t x_to,
                                uint8_t night, const GColor globe_colors[4]) {
+#if defined(PBL_COLOR)
   int16_t run_x = x_from;
   int8_t run_land = -1;
   for (int16_t x = x_from; x < x_to; x++) {
@@ -337,6 +498,24 @@ static void fb_draw_globe_span(GBitmap *fb, int16_t y, int32_t row, int16_t x_fr
   }
   if (run_land >= 0)
     fb_fill_rect(fb, run_x, y, x_to - run_x, 1, globe_colors[night + (run_land << 1)]);
+#else
+  (void)globe_colors;
+  if (y < 0 || y >= MAP_H)
+    return;
+  GBitmapDataRowInfo info = gbitmap_get_data_row_info(fb, y);
+  int16_t rx0 = x_from > info.min_x ? x_from : info.min_x;
+  int16_t rx1 = (x_to - 1) < info.max_x ? (x_to - 1) : info.max_x;
+  for (int16_t x = rx0; x <= rx1; x++) {
+    int32_t i = row + (x - s_geom.x0);
+    int8_t land = (s_land_bits[i >> 3] >> (i & 7)) & 1;
+    bool white;
+    if (!night)
+      white = land ? true : (((x ^ y) & 1) == 0);
+    else
+      white = land ? (((x & 1) == 0) && ((y & 1) == 0)) : false;
+    fb_set_px_bw(info.data, x, white);
+  }
+#endif
 }
 
 static void fb_draw_map(GBitmap *fb, const YlSun *sun, double orig_lat, double orig_lon) {
@@ -346,18 +525,25 @@ static void fb_draw_map(GBitmap *fb, const YlSun *sun, double orig_lat, double o
   double cos_lat0 = cos(lat0);
   if (!s_land_valid || s_land_lon != orig_lon || s_land_lat != orig_lat) {
     if (!load_land_cache(orig_lon, orig_lat)) {
-      yl_cache_land(&s_geom, YL_WORLD_MASK, orig_lon, orig_lat, s_land_bits);
-      s_land_lon = orig_lon;
-      s_land_lat = orig_lat;
-      s_land_valid = true;
-      s_land_unsaved = true;
+      if (compute_land_from_resource(orig_lon, orig_lat)) {
+        s_land_lon = orig_lon;
+        s_land_lat = orig_lat;
+        s_land_valid = true;
+        s_land_unsaved = true;
+      }
     }
   }
   YlSunFrame sf;
   yl_sun_frame_init(sun, lon0, sin_lat0, cos_lat0, &sf);
+#if defined(PBL_COLOR)
   const GColor globe_colors[4] = {
     GColorBlue, GColorOxfordBlue, GColorGreen, GColorDarkGreen
   };
+#else
+  const GColor globe_colors[4] = {
+    GColorWhite, GColorBlack, GColorWhite, GColorBlack
+  };
+#endif
   for (int16_t y = s_geom.y0; y < s_geom.y1; y++) {
     YlScanline sl = yl_scanline_terminator(&s_geom, &sf, y);
     if (!sl.valid)
@@ -441,27 +627,33 @@ static void ctx_restore_stars_in_rect(GContext *ctx, int year, int n, const YlTh
 }
 
 static void fb_draw_sun_mark(GBitmap *fb, int16_t x, int16_t y) {
+  GColor core = PBL_IF_COLOR_ELSE(GColorYellow, GColorWhite);
   fb_fill_rect(fb, x - 4, y - 1, 9, 3, GColorBlack);
   fb_fill_rect(fb, x - 1, y - 4, 3, 9, GColorBlack);
-  fb_fill_rect(fb, x - 3, y, 7, 1, GColorYellow);
-  fb_fill_rect(fb, x, y - 3, 1, 7, GColorYellow);
-  fb_fill_rect(fb, x - 1, y - 1, 3, 3, GColorYellow);
-  fb_fill_rect(fb, x - 3, y - 3, 1, 1, GColorYellow);
-  fb_fill_rect(fb, x + 3, y - 3, 1, 1, GColorYellow);
-  fb_fill_rect(fb, x - 3, y + 3, 1, 1, GColorYellow);
-  fb_fill_rect(fb, x + 3, y + 3, 1, 1, GColorYellow);
-  fb_fill_rect(fb, x - 2, y - 2, 1, 1, GColorYellow);
-  fb_fill_rect(fb, x + 2, y - 2, 1, 1, GColorYellow);
-  fb_fill_rect(fb, x - 2, y + 2, 1, 1, GColorYellow);
-  fb_fill_rect(fb, x + 2, y + 2, 1, 1, GColorYellow);
+  fb_fill_rect(fb, x - 3, y, 7, 1, core);
+  fb_fill_rect(fb, x, y - 3, 1, 7, core);
+  fb_fill_rect(fb, x - 1, y - 1, 3, 3, core);
+  fb_fill_rect(fb, x - 3, y - 3, 1, 1, core);
+  fb_fill_rect(fb, x + 3, y - 3, 1, 1, core);
+  fb_fill_rect(fb, x - 3, y + 3, 1, 1, core);
+  fb_fill_rect(fb, x + 3, y + 3, 1, 1, core);
+  fb_fill_rect(fb, x - 2, y - 2, 1, 1, core);
+  fb_fill_rect(fb, x + 2, y - 2, 1, 1, core);
+  fb_fill_rect(fb, x - 2, y + 2, 1, 1, core);
+  fb_fill_rect(fb, x + 2, y + 2, 1, 1, core);
 }
 
 // A small pale disc with a dark rim, distinct from the white-cored location pin.
 static void fb_draw_moon_mark(GBitmap *fb, int16_t x, int16_t y) {
+  GColor fill = PBL_IF_COLOR_ELSE(GColorLightGray, GColorWhite);
   fb_fill_rect(fb, x - 3, y - 2, 7, 5, GColorBlack);
   fb_fill_rect(fb, x - 2, y - 3, 5, 7, GColorBlack);
-  fb_fill_rect(fb, x - 2, y - 1, 5, 3, GColorLightGray);
-  fb_fill_rect(fb, x - 1, y - 2, 3, 5, GColorLightGray);
+  fb_fill_rect(fb, x - 2, y - 1, 5, 3, fill);
+  fb_fill_rect(fb, x - 1, y - 2, 3, 5, fill);
+#if defined(PBL_BW)
+  // Crescent cutout so the Moon reads apart from the square location pin on 1-bit B&W.
+  fb_fill_rect(fb, x + 1, y - 1, 1, 3, GColorBlack);
+#endif
 }
 
 static void fb_draw_location_pin(GBitmap *fb, int16_t x, int16_t y) {
@@ -472,7 +664,7 @@ static void fb_draw_location_pin(GBitmap *fb, int16_t x, int16_t y) {
 
 static int16_t text_width(const char *s, GFont font) {
   return graphics_text_layout_get_content_size(
-    s, font, GRect(0, 0, 260, 60), GTextOverflowModeTrailingEllipsis, GTextAlignmentLeft).w;
+    s, font, GRect(0, 0, MAP_W, 60), GTextOverflowModeTrailingEllipsis, GTextAlignmentLeft).w;
 }
 
 static bool is_digit_char(char c) {
@@ -501,7 +693,7 @@ static void draw_tracked(GContext *ctx, const char *text, GFont font, GColor col
     if (n >= sizeof(part)) n = sizeof(part) - 1;
     memcpy(part, text + start, n);
     part[n] = '\0';
-    graphics_draw_text(ctx, part, font, GRect(x, y, 200, 30),
+    graphics_draw_text(ctx, part, font, GRect(x, y, MAP_W, 30),
                        GTextOverflowModeTrailingEllipsis, GTextAlignmentLeft, NULL);
     x += text_width(part, font) + DIGIT_GAP;
     start = i;
@@ -524,22 +716,6 @@ static void draw_bit_rows_u16(GContext *ctx, const uint16_t *rows, int offset, i
   }
 }
 
-static void draw_bit_rows_u8_2x(GContext *ctx, const uint8_t *rows, int offset, int count,
-                                int16_t x, int16_t y, GColor color) {
-  graphics_context_set_fill_color(ctx, color);
-  for (int row = 0; row < count; row++) {
-    uint8_t bits = rows[offset + row];
-    if (!bits) continue;
-    int col = 0;
-    while (col < 7) {
-      if (!(bits & (0x40u >> col))) { col++; continue; }
-      int start = col;
-      while (col < 7 && (bits & (0x40u >> col))) col++;
-      graphics_fill_rect(ctx, GRect(x + start * 2, y + row * 2, (col - start) * 2, 2), 0, GCornerNone);
-    }
-  }
-}
-
 static void draw_bit_rows_u8_1x(GContext *ctx, const uint8_t *rows, int count, int width,
                                 int16_t x, int16_t y, GColor color) {
   graphics_context_set_fill_color(ctx, color);
@@ -557,6 +733,24 @@ static void draw_bit_rows_u8_1x(GContext *ctx, const uint8_t *rows, int count, i
   }
 }
 
+#if MOON_SCALE_2X
+static void draw_bit_rows_u8_2x(GContext *ctx, const uint8_t *rows, int offset, int count,
+                                int16_t x, int16_t y, GColor color) {
+  graphics_context_set_fill_color(ctx, color);
+  for (int row = 0; row < count; row++) {
+    uint8_t bits = rows[offset + row];
+    if (!bits) continue;
+    int col = 0;
+    while (col < 7) {
+      if (!(bits & (0x40u >> col))) { col++; continue; }
+      int start = col;
+      while (col < 7 && (bits & (0x40u >> col))) col++;
+      graphics_fill_rect(ctx, GRect(x + start * 2, y + row * 2, (col - start) * 2, 2), 0, GCornerNone);
+    }
+  }
+}
+#endif
+
 static void draw_battery_glyph(GContext *ctx, int16_t x, int16_t y, int percent,
                                GColor ink, GColor level) {
   graphics_context_set_fill_color(ctx, ink);
@@ -572,8 +766,33 @@ static void draw_battery_glyph(GContext *ctx, int16_t x, int16_t y, int percent,
   }
 }
 
+static bool should_show_battery(int percent, bool charging) {
+  uint32_t mode = s_flags & YL_FLAG_BAT_MASK;
+  if (mode == YL_FLAG_BAT_OFF)
+    return false;
+  if (mode == YL_FLAG_BAT_LOW_ONLY)
+    return charging || percent <= BATTERY_LOW;
+  return true;
+}
+
 static void draw_battery(GContext *ctx, const YlTheme *th, int percent, bool charging,
-                         bool restore_uncovered_stars, int year, int stars) {
+                         bool show, bool restore_uncovered_stars, int year, int stars) {
+  int16_t clear_y = (int16_t)(BATTERY_TOP - 2);
+  if (!show) {
+    if (restore_uncovered_stars && s_bat_valid && s_bat_shown && s_bat_clear_w > 0) {
+      graphics_context_set_fill_color(ctx, th->sky);
+      graphics_fill_rect(ctx, GRect(s_bat_clear_x, clear_y, s_bat_clear_w, s_bat_clear_h), 0, GCornerNone);
+      ctx_restore_stars_in_rect(ctx, year, stars, th, s_bat_clear_x, clear_y, s_bat_clear_w, s_bat_clear_h);
+    }
+    s_bat_valid = true;
+    s_bat_shown = false;
+    s_bat_percent = percent;
+    s_bat_charging = charging;
+    s_bat_theme = s_theme_idx;
+    s_bat_clear_w = 0;
+    return;
+  }
+
   bool low = (percent <= BATTERY_LOW && !charging);
   GColor ink = low ? th->star : th->sky_muted;
   GColor level = charging ? th->season : ink;
@@ -581,14 +800,31 @@ static void draw_battery(GContext *ctx, const YlTheme *th, int percent, bool cha
   char digits[4];
   snprintf(digits, sizeof(digits), "%d", percent);
   int16_t digits_w = tracked_width(digits, s_small_font);
-  int16_t width = (int16_t)(BATTERY_W + BATTERY_GAP + digits_w + 1 + PERCENT_W);
-  int16_t left = (int16_t)(BATTERY_RIGHT - width);
-  int16_t clear_x = (int16_t)(left - 1);
-  int16_t clear_y = (int16_t)(BATTERY_TOP - 2);
-  int16_t clear_w = (int16_t)(width + 3);
-  int16_t clear_h = (int16_t)(BATTERY_DIGIT_H + 4);
+  int16_t text_w = (int16_t)(digits_w + 1 + PERCENT_W);
 
-  if (restore_uncovered_stars && s_bat_valid && s_bat_clear_x < clear_x) {
+#if BATTERY_STACKED
+  int16_t width = text_w > BATTERY_W ? text_w : BATTERY_W;
+  int16_t total_h = (int16_t)(BATTERY_BODY_H + BATTERY_STACK_GAP + BATTERY_DIGIT_H);
+  int16_t left = (int16_t)(BATTERY_RIGHT - width);
+  int16_t glyph_x = (int16_t)(left + (width - BATTERY_W) / 2);
+  int16_t glyph_y = BATTERY_TOP;
+  int16_t digits_x = (int16_t)(left + (width - text_w) / 2);
+  int16_t digits_top = (int16_t)(BATTERY_TOP + BATTERY_BODY_H + BATTERY_STACK_GAP);
+#else
+  int16_t width = (int16_t)(BATTERY_W + BATTERY_GAP + text_w);
+  int16_t total_h = BATTERY_DIGIT_H;
+  int16_t left = (int16_t)(BATTERY_RIGHT - width);
+  int16_t glyph_x = left;
+  int16_t glyph_y = (int16_t)(BATTERY_TOP + (BATTERY_DIGIT_H - BATTERY_BODY_H) / 2);
+  int16_t digits_x = (int16_t)(left + BATTERY_W + BATTERY_GAP);
+  int16_t digits_top = BATTERY_TOP;
+#endif
+
+  int16_t clear_x = (int16_t)(left - 1);
+  int16_t clear_w = (int16_t)(width + 3);
+  int16_t clear_h = (int16_t)(total_h + 4);
+
+  if (restore_uncovered_stars && s_bat_valid && s_bat_shown && s_bat_clear_x < clear_x) {
     int16_t strip_w = (int16_t)(clear_x - s_bat_clear_x);
     graphics_context_set_fill_color(ctx, th->sky);
     graphics_fill_rect(ctx, GRect(s_bat_clear_x, clear_y, strip_w, clear_h), 0, GCornerNone);
@@ -597,33 +833,63 @@ static void draw_battery(GContext *ctx, const YlTheme *th, int percent, bool cha
 
   graphics_context_set_fill_color(ctx, th->sky);
   graphics_fill_rect(ctx, GRect(clear_x, clear_y, clear_w, clear_h), 0, GCornerNone);
-  draw_battery_glyph(ctx, left, (int16_t)(BATTERY_TOP + (BATTERY_DIGIT_H - BATTERY_BODY_H) / 2),
-                     percent, ink, level);
-  int16_t digits_x = (int16_t)(left + BATTERY_W + BATTERY_GAP);
+  draw_battery_glyph(ctx, glyph_x, glyph_y, percent, ink, level);
   // Gothic 14 Bold digits start 5 px below the GRect top passed to graphics_draw_text.
-  draw_tracked(ctx, digits, s_small_font, ink, digits_x, (int16_t)(BATTERY_TOP - 5));
+  draw_tracked(ctx, digits, s_small_font, ink, digits_x, (int16_t)(digits_top - 5));
   draw_bit_rows_u8_1x(ctx, YL_PERCENT_SIGN, PERCENT_H, PERCENT_W,
                       (int16_t)(digits_x + digits_w + 1),
-                      (int16_t)(BATTERY_TOP + BATTERY_DIGIT_H - PERCENT_H), ink);
+                      (int16_t)(digits_top + BATTERY_DIGIT_H - PERCENT_H), ink);
 
   s_bat_valid = true;
+  s_bat_shown = true;
   s_bat_percent = percent;
   s_bat_charging = charging;
   s_bat_theme = s_theme_idx;
   s_bat_clear_x = clear_x;
+  s_bat_clear_w = clear_w;
+  s_bat_clear_h = clear_h;
+}
+
+static void draw_bt_indicator(GContext *ctx, const YlTheme *th, bool show,
+                              bool restore_stars, int year, int stars) {
+  int16_t clear_x = (int16_t)(BT_X - 2);
+  int16_t clear_y = (int16_t)(BT_Y - 2);
+  int16_t clear_w = (int16_t)(BT_ICON_W + 4);
+  int16_t clear_h = (int16_t)(BT_ICON_H + 4);
+
+  if (!show) {
+    if (restore_stars && s_bt_valid && s_bt_shown) {
+      graphics_context_set_fill_color(ctx, th->sky);
+      graphics_fill_rect(ctx, GRect(clear_x, clear_y, clear_w, clear_h), 0, GCornerNone);
+      ctx_restore_stars_in_rect(ctx, year, stars, th, clear_x, clear_y, clear_w, clear_h);
+    }
+    s_bt_valid = true;
+    s_bt_shown = false;
+    s_bt_theme = s_theme_idx;
+    return;
+  }
+
+  graphics_context_set_fill_color(ctx, th->sky);
+  graphics_fill_rect(ctx, GRect(clear_x, clear_y, clear_w, clear_h), 0, GCornerNone);
+  draw_bit_rows_u8_1x(ctx, YL_BT_OFF_ICON, BT_ICON_H, BT_ICON_W, BT_X, BT_Y, th->sky_muted);
+  s_bt_valid = true;
+  s_bt_shown = true;
+  s_bt_theme = s_theme_idx;
 }
 
 static void draw_ruler_bar(GContext *ctx, int16_t left, int16_t right, int16_t dot_x,
-                           const YlSolarPhase *phase, const YlTheme *th) {
+                           const YlSolarPhase *phase, const YlTheme *th, bool show_rain) {
   const int16_t y = RULER_Y;
   graphics_context_set_fill_color(ctx, th->ink);
   graphics_fill_rect(ctx, GRect(left, y, right - left + 1, 1), 0, GCornerNone);
   graphics_fill_rect(ctx, GRect(left, y - 3, 1, 7), 0, GCornerNone);
   graphics_fill_rect(ctx, GRect(right, y - 3, 1, 7), 0, GCornerNone);
-  YlRulerSpan bars[YL_MAX_RAIN_SPANS];
-  int n_bars = yl_ruler_rain_spans(&s_wx, phase, left, right, bars, YL_MAX_RAIN_SPANS);
-  for (int i = 0; i < n_bars; i++)
-    graphics_fill_rect(ctx, GRect(bars[i].x0, y - 1, bars[i].x1 - bars[i].x0 + 1, 3), 0, GCornerNone);
+  if (show_rain) {
+    YlRulerSpan bars[YL_MAX_RAIN_SPANS];
+    int n_bars = yl_ruler_rain_spans(&s_wx, phase, left, right, bars, YL_MAX_RAIN_SPANS);
+    for (int i = 0; i < n_bars; i++)
+      graphics_fill_rect(ctx, GRect(bars[i].x0, y - 1, bars[i].x1 - bars[i].x0 + 1, 3), 0, GCornerNone);
+  }
   if (dot_x >= 0) {
     graphics_context_set_fill_color(ctx, th->paper);
     graphics_fill_rect(ctx, GRect(dot_x - 5, y - 5, 11, 11), 0, GCornerNone);
@@ -665,8 +931,13 @@ static void update_solar_labels(const YlSolarPhase *phase, bool is_24h) {
     if (lt) { lh = lt->tm_hour; lm = lt->tm_min; }
   }
   yl_format_solar_time(end, has_off, off, is_24h, lh, lm, t_end, sizeof(t_end));
+#if COMPACT_SOLAR_LABELS
+  snprintf(s_r_start_text, sizeof(s_r_start_text), "%s%s", night ? "S " : "R ", t_start);
+  snprintf(s_r_end_text, sizeof(s_r_end_text), "%s%s", night ? "R " : "S ", t_end);
+#else
   snprintf(s_r_start_text, sizeof(s_r_start_text), "%s%s", night ? "SET " : "RISE ", t_start);
   snprintf(s_r_end_text, sizeof(s_r_end_text), "%s%s", night ? "RISE " : "SET ", t_end);
+#endif
 }
 
 static bool point_near_rim(int16_t px, int16_t py) {
@@ -713,16 +984,25 @@ static void layer_update_proc(Layer *layer, GContext *ctx) {
   }
   int stars = s_d_stars;
 
+  bool show_moon = (s_flags & YL_FLAG_HIDE_MOON) == 0;
+  bool show_rain = (s_flags & YL_FLAG_HIDE_RAIN) == 0;
   bool can_shade = (s_wx.has_loc != 0) || s_default_globe;
   bool globe_dirty = can_shade && (s_force_full || s_g_lon_e4 != orig_lon_e4 ||
                                    s_g_lat_e4 != orig_lat_e4 || s_g_step != step ||
-                                   s_g_stars != stars || s_g_theme != s_theme_idx);
+                                   s_g_stars != stars || s_g_theme != s_theme_idx ||
+                                   s_g_show_moon != show_moon);
 
   int bat_percent = s_battery.charge_percent;
   if (bat_percent > 100) bat_percent = 100;
   bool bat_charging = s_battery.is_charging;
-  bool bat_dirty = s_force_full || !s_bat_valid || s_bat_percent != bat_percent ||
-                   s_bat_charging != bat_charging || s_bat_theme != s_theme_idx;
+  bool show_bat = should_show_battery(bat_percent, bat_charging);
+  bool bat_dirty = s_force_full || !s_bat_valid || s_bat_shown != show_bat ||
+                   (show_bat && (s_bat_percent != bat_percent || s_bat_charging != bat_charging)) ||
+                   s_bat_theme != s_theme_idx;
+
+  bool show_bt_off = !s_bt_connected && ((s_flags & YL_FLAG_HIDE_BT_ICON) == 0);
+  bool bt_dirty = s_force_full || !s_bt_valid || s_bt_shown != show_bt_off ||
+                  s_bt_theme != s_theme_idx;
 
   YlSolarPhase phase = yl_solar_phase_for(&s_wx, now_sec, &s_solar_cache);
   bool is_24h = clock_is_24h_style();
@@ -753,13 +1033,13 @@ static void layer_update_proc(Layer *layer, GContext *ctx) {
     s_h_ink != ink.argb || s_h_mood != mood || s_h_moon != moon ||
     s_h_stale != s_stale || s_h_has_wx != (s_wx.has_weather != 0) ||
     (s_wx.has_weather && s_h_temp != s_wx.temp) ||
-    s_h_rain_hash != rain_sig ||
+    s_h_rain_hash != rain_sig || s_h_show_rain != show_rain ||
     strcmp(s_h_start_text, s_r_start_text) != 0 ||
     strcmp(s_h_end_text, s_r_end_text) != 0;
   bool dot_moved = (s_h_ruler_x != ruler_x);
   int time_key = (lt_copy.tm_hour * 60 + lt_copy.tm_min) * 2 + (is_24h ? 1 : 0);
 
-  if (can_shade && !globe_dirty && !bat_dirty && !hud_body_dirty && !dot_moved &&
+  if (can_shade && !globe_dirty && !bat_dirty && !bt_dirty && !hud_body_dirty && !dot_moved &&
       s_h_valid && s_h_time_key == time_key)
     return;
 
@@ -781,7 +1061,8 @@ static void layer_update_proc(Layer *layer, GContext *ctx) {
 
     YlSun sun = yl_sun_at(now_sec);
     double moon_lon = 0.0, moon_lat = 0.0;
-    yl_moon_at(now_sec, &moon_lon, &moon_lat);
+    if (show_moon)
+      yl_moon_at(now_sec, &moon_lon, &moon_lat);
     GBitmap *fb = graphics_capture_frame_buffer(ctx);
     if (fb) {
       if (sky_dirty)
@@ -796,9 +1077,12 @@ static void layer_update_proc(Layer *layer, GContext *ctx) {
       YlPoint sun_pip = yl_project_globe(&s_geom, sun.lon, sun.lat, lon0, sin_lat0, cos_lat0);
       if (sun_pip.visible)
         fb_draw_sun_mark(fb, sun_pip.x, sun_pip.y);
-      YlPoint moon_pip = yl_project_globe(&s_geom, moon_lon, moon_lat, lon0, sin_lat0, cos_lat0);
-      if (moon_pip.visible)
-        fb_draw_moon_mark(fb, moon_pip.x, moon_pip.y);
+      YlPoint moon_pip = { 0, 0, false };
+      if (show_moon) {
+        moon_pip = yl_project_globe(&s_geom, moon_lon, moon_lat, lon0, sin_lat0, cos_lat0);
+        if (moon_pip.visible)
+          fb_draw_moon_mark(fb, moon_pip.x, moon_pip.y);
+      }
       if (s_wx.has_loc) {
         YlPoint pin = yl_project_globe(&s_geom, s_wx.lon, s_wx.lat, lon0, sin_lat0, cos_lat0);
         if (pin.visible)
@@ -810,6 +1094,7 @@ static void layer_update_proc(Layer *layer, GContext *ctx) {
       s_g_step = step;
       s_g_stars = stars;
       s_g_theme = s_theme_idx;
+      s_g_show_moon = show_moon;
       s_g_sun_x = sun_pip.visible ? sun_pip.x : -1;
       s_g_sun_y = sun_pip.visible ? sun_pip.y : -1;
       s_g_moon_x = moon_pip.visible ? moon_pip.x : -1;
@@ -820,16 +1105,17 @@ static void layer_update_proc(Layer *layer, GContext *ctx) {
   }
 
   if (sky_redrawn || bat_dirty)
-    draw_battery(ctx, th, bat_percent, bat_charging, can_shade && !sky_redrawn, year, stars);
+    draw_battery(ctx, th, bat_percent, bat_charging, show_bat, can_shade && !sky_redrawn, year, stars);
+  if (sky_redrawn || bt_dirty)
+    draw_bt_indicator(ctx, th, show_bt_off, can_shade && !sky_redrawn, year, stars);
 
   // Clear HUD or tight clock band only.
   graphics_context_set_fill_color(ctx, th->paper);
   if (full_hud) {
     graphics_fill_rect(ctx, GRect(0, hud_y, w, hud_h), 0, GCornerNone);
   } else {
-    // Tighten minute-only LCD dirty band to actual glyph ink rows (32px vs 42px: -24% SPI rows).
-    int16_t strip_y = hud_y + 3;
-    int16_t strip_h = 32;
+    int16_t strip_y = (int16_t)(hud_y + TIME_STRIP_Y_OFF);
+    int16_t strip_h = TIME_STRIP_H;
     if (hud_y < MAP_H) {
       strip_y = hud_y;
       strip_h = CLOCK_H;
@@ -840,15 +1126,15 @@ static void layer_update_proc(Layer *layer, GContext *ctx) {
   char time_str[8];
   yl_format_time(lt_copy.tm_hour, lt_copy.tm_min, is_24h, time_str, sizeof(time_str));
   int16_t time_w = text_width(time_str, s_time_font);
-  int16_t time_x = (w - time_w) / 2;
+  int16_t time_x = (int16_t)((w - time_w) / 2);
   graphics_context_set_text_color(ctx, th->ink);
-  // Pebble Bitham-42 internal top bearing is 8px vs Poco's 0-based drawText.
-  graphics_draw_text(ctx, time_str, s_time_font, GRect(time_x, hud_y - 8, time_w + 8, CLOCK_H + 8),
+  graphics_draw_text(ctx, time_str, s_time_font,
+                     GRect(time_x, hud_y - TIME_TOP_OFFSET, time_w + 8, CLOCK_H + TIME_TOP_OFFSET),
                      GTextOverflowModeTrailingEllipsis, GTextAlignmentLeft, NULL);
   if (!is_24h) {
     const char *period = lt_copy.tm_hour < 12 ? "AM" : "PM";
     graphics_context_set_text_color(ctx, th->muted);
-    graphics_draw_text(ctx, period, s_small_font, GRect(time_x + time_w + 5, hud_y + 20, 30, 18),
+    graphics_draw_text(ctx, period, s_small_font, GRect(time_x + time_w + 4, hud_y + PERIOD_Y_OFF, 28, 18),
                        GTextOverflowModeTrailingEllipsis, GTextAlignmentLeft, NULL);
   }
   s_h_time_key = time_key;
@@ -860,19 +1146,27 @@ static void layer_update_proc(Layer *layer, GContext *ctx) {
     else
       snprintf(weather_str, sizeof(weather_str), "--\xC2\xB0");
 
-    draw_tracked(ctx, s_d_date_text, s_date_font, th->ink, CAPTION_INSET, CAPTION_Y - 3);
+    draw_tracked(ctx, s_d_date_text, s_date_font, th->ink, CAPTION_INSET, CAPTION_Y - DATE_Y_OFF);
+#if MOON_SCALE_2X
     draw_bit_rows_u8_2x(ctx, YL_MOON_DATA, moon * 7, 7,
-                        CAPTION_INSET + tracked_width(s_d_date_text, s_date_font) + 8,
-                        CAPTION_Y + 3, th->ink);
-    int16_t weather_x = w - CAPTION_INSET - tracked_width(weather_str, s_date_font);
-    draw_tracked(ctx, weather_str, s_date_font, ink, weather_x, CAPTION_Y - 3);
+                        (int16_t)(CAPTION_INSET + tracked_width(s_d_date_text, s_date_font) + 8),
+                        CAPTION_Y + MOON_Y_OFF, th->ink);
+#else
+    draw_bit_rows_u8_1x(ctx, YL_MOON_DATA + moon * 7, 7, 7,
+                        (int16_t)(CAPTION_INSET + tracked_width(s_d_date_text, s_date_font) + 5),
+                        CAPTION_Y + MOON_Y_OFF, th->ink);
+#endif
+    int16_t weather_x = (int16_t)(w - CAPTION_INSET - tracked_width(weather_str, s_date_font));
+    draw_tracked(ctx, weather_str, s_date_font, ink, weather_x, CAPTION_Y - DATE_Y_OFF);
     if (mood >= 0)
-      draw_bit_rows_u16(ctx, YL_WEATHER_ICONS, mood * 16, 16, weather_x - 22, CAPTION_Y + 3, ink);
+      draw_bit_rows_u16(ctx, YL_WEATHER_ICONS, mood * 16, 16,
+                        (int16_t)(weather_x - ICON_GAP), CAPTION_Y + ICON_Y_OFF, ink);
 
-    draw_ruler_bar(ctx, r_left, r_right, ruler_x, &phase, th);
+    draw_ruler_bar(ctx, r_left, r_right, ruler_x, &phase, th, show_rain);
     draw_tracked(ctx, s_r_start_text, s_small_font, th->ink, SOLAR_LABEL_INSET, SOLAR_LABEL_Y - 2);
     draw_tracked(ctx, s_r_end_text, s_small_font, th->ink,
-                 w - SOLAR_LABEL_INSET - tracked_width(s_r_end_text, s_small_font), SOLAR_LABEL_Y - 2);
+                 (int16_t)(w - SOLAR_LABEL_INSET - tracked_width(s_r_end_text, s_small_font)),
+                 SOLAR_LABEL_Y - 2);
 
     s_h_valid = true;
     s_h_w = w;
@@ -886,12 +1180,13 @@ static void layer_update_proc(Layer *layer, GContext *ctx) {
     s_h_moon = moon;
     s_h_ruler_x = ruler_x;
     s_h_rain_hash = rain_sig;
+    s_h_show_rain = show_rain;
     strncpy(s_h_start_text, s_r_start_text, sizeof(s_h_start_text) - 1);
     strncpy(s_h_end_text, s_r_end_text, sizeof(s_h_end_text) - 1);
   } else if (ruler_only) {
     graphics_context_set_fill_color(ctx, th->paper);
     graphics_fill_rect(ctx, GRect(0, RULER_Y - 5, w, 11), 0, GCornerNone);
-    draw_ruler_bar(ctx, r_left, r_right, ruler_x, &phase, th);
+    draw_ruler_bar(ctx, r_left, r_right, ruler_x, &phase, th, show_rain);
     s_h_ruler_x = ruler_x;
   }
 
@@ -918,12 +1213,26 @@ static bool apply_theme(int idx, bool from_persist) {
   return true;
 }
 
+static bool apply_flags(uint32_t flags, bool from_persist) {
+  flags &= 0x3Fu;
+  if (flags == s_flags)
+    return false;
+  s_flags = flags;
+  if (!from_persist)
+    persist_write_int(PERSIST_KEY_FLAGS, (int32_t)flags);
+  return true;
+}
+
 static void inbox_received_cb(DictionaryIterator *iter, void *context) {
   (void)context;
-  bool theme_changed = false;
+  bool ui_changed = false;
   Tuple *t_theme = dict_find(iter, MESSAGE_KEY_THEME);
   if (t_theme)
-    theme_changed = apply_theme((int)t_theme->value->int32, false);
+    ui_changed = apply_theme((int)t_theme->value->int32, false) || ui_changed;
+
+  Tuple *t_flags = dict_find(iter, MESSAGE_KEY_FLAGS);
+  if (t_flags)
+    ui_changed = apply_flags((uint32_t)t_flags->value->int32, false) || ui_changed;
 
   Tuple *t_payload = dict_find(iter, MESSAGE_KEY_PAYLOAD);
   if (t_payload && t_payload->type == TUPLE_CSTRING) {
@@ -950,11 +1259,11 @@ static void inbox_received_cb(DictionaryIterator *iter, void *context) {
     if (changed)
       s_solar_cache.valid = false;
     save_wx_persist();
-    if (changed || was_stale != s_stale || theme_changed || !s_h_valid) {
+    if (changed || was_stale != s_stale || ui_changed || !s_h_valid) {
       if (s_layer)
         layer_mark_dirty(s_layer);
     }
-  } else if (theme_changed && s_layer) {
+  } else if (ui_changed && s_layer) {
     layer_mark_dirty(s_layer);
   }
 }
@@ -1011,8 +1320,15 @@ static void battery_handler(BatteryChargeState charge) {
 }
 
 static void bt_handler(bool connected) {
-  if (connected)
+  bool was_connected = s_bt_connected;
+  s_bt_connected = connected;
+  if (connected) {
     request_sync_if_cold();
+  } else if (was_connected && (s_flags & YL_FLAG_BT_VIBE) && !quiet_time_is_active()) {
+    vibes_short_pulse();
+  }
+  if (was_connected != connected && s_layer)
+    layer_mark_dirty(s_layer);
 }
 
 static void focus_did_handler(bool in_focus) {
@@ -1041,8 +1357,8 @@ static void unobstructed_did_change_handler(void *context) {
 static void window_load(Window *window) {
   Layer *root = window_get_root_layer(window);
   GRect bounds = layer_get_bounds(root);
-  s_time_font = fonts_get_system_font(FONT_KEY_BITHAM_42_BOLD);
-  s_date_font = fonts_get_system_font(FONT_KEY_GOTHIC_18_BOLD);
+  s_time_font = fonts_get_system_font(TIME_FONT_KEY);
+  s_date_font = fonts_get_system_font(DATE_FONT_KEY);
   s_small_font = fonts_get_system_font(FONT_KEY_GOTHIC_14_BOLD);
 
   s_layer = layer_create(bounds);
@@ -1059,6 +1375,8 @@ static void window_unload(Window *window) {
 static void restore_persist(void) {
   if (persist_exists(PERSIST_KEY_THEME))
     apply_theme((int)persist_read_int(PERSIST_KEY_THEME), true);
+  if (persist_exists(PERSIST_KEY_FLAGS))
+    apply_flags((uint32_t)persist_read_int(PERSIST_KEY_FLAGS), true);
 
   YlPersistWx stored;
   if (persist_read_data(PERSIST_KEY_WX, &stored, sizeof(stored)) == (int)sizeof(stored) &&
@@ -1076,6 +1394,7 @@ static void init(void) {
   yl_globe_geom_init(&s_geom, MAP_W, MAP_H, GLOBE_CX, GLOBE_CY, GLOBE_R);
   restore_persist();
   s_battery = battery_state_service_peek();
+  s_bt_connected = connection_service_peek_pebble_app_connection();
 
   s_window = window_create();
   window_set_background_color(s_window, GColorClear);
