@@ -53,8 +53,9 @@ function loadPkjs(options = {}) {
     },
     navigator: {geolocation: geo},
     console: {log() {}},
-    setTimeout(fn, delay) { timers.push({fn, delay}); return timers.length; },
-    Date,
+    setTimeout(fn, delay) { const t = {fn, delay, cleared: false}; timers.push(t); return timers.length; },
+    clearTimeout(id) { if (timers[id - 1]) timers[id - 1].cleared = true; },
+    Date: options.Date || Date,
     JSON,
     Math,
     isFinite,
@@ -150,18 +151,19 @@ test('a tight network fix in a new place fetches without waiting on GPS', () => 
   assert.equal(new URL(h.xhrs[0].url).searchParams.get('latitude'), '30.3');
 });
 
-test('the phone rechecks location every ten minutes while the face runs', () => {
+test('the phone rechecks location periodically while the face runs', () => {
   const geo = recordingGeo();
   const h = loadPkjs({store: {wx2: JSON.stringify(freshCache())}, geo});
   h.listeners.ready();
-  const tick = h.timers.find(t => t.delay === 600000);
+  const isMoveTimer = t => t.delay === 600000 || t.delay === 1200000 || t.delay === 1800000;
+  const tick = h.timers.find(isMoveTimer);
   assert.ok(tick);
   tick.fn();
   assert.equal(geo.calls.length, 2);
-  assert.equal(h.timers.filter(t => t.delay === 600000).length, 2, 'reschedules itself');
+  assert.equal(h.timers.filter(isMoveTimer).length, 2, 'reschedules itself');
 });
 
-test('the ten-minute move check stays light even after the 15-minute freshness window', () => {
+test('the move check stays light even after the 15-minute freshness window', () => {
   const geo = recordingGeo();
   const twentyMinOld = {lat: 30, lon: -97, updatedAt: Date.now() - 20 * 60 * 1000,
     weather: {current: {temperature_2m: 70, weather_code: 0}}};
@@ -169,7 +171,7 @@ test('the ten-minute move check stays light even after the 15-minute freshness w
   h.listeners.ready();
   const xhrsBefore = h.xhrs.length;
   const geoBefore = geo.calls.length;
-  const tick = h.timers.find(t => t.delay === 600000);
+  const tick = h.timers.find(t => t.delay === 600000 || t.delay === 1200000 || t.delay === 1800000);
   tick.fn();
   assert.equal(h.xhrs.length, xhrsBefore, 'does not refetch weather while stationary');
   assert.equal(geo.calls.length, geoBefore + 1);
@@ -494,4 +496,101 @@ test('failed AppMessage sends back off exponentially', () => {
     t.fn();
   }
   assert.deepEqual(delays, [2000, 4000, 8000, 16000, 32000]);
+});
+
+test('acked payload skips redundant BLE replay on relaunch, while CMD 2 forces replay', () => {
+  const geo = recordingGeo();
+  const store = {wx2: JSON.stringify(freshCache())};
+  const first = loadPkjs({store, geo});
+  first.listeners.ready();
+  assert.equal(first.sent.length, 1);
+  first.sent[0].ok();
+
+  const second = loadPkjs({store: Object.fromEntries(first.store), geo});
+  second.listeners.ready();
+  assert.equal(second.sent.length, 0, 'skips redundant BLE cache replay after ACK');
+
+  // Watch cold-booting without localStorage sends CMD 2 to request cache replay.
+  second.listeners.appmessage({payload: {CMD: 2}});
+  assert.equal(second.sent.length, 1, 'CMD 2 replays cached payload even when previously ACKed');
+});
+
+test('relaunch within 50 minutes skips weather refetch, while hourly CMD 1 still refreshes after 15 minutes', () => {
+  const geo = recordingGeo();
+  const thirtyMinOld = {lat: 30, lon: -97, updatedAt: Date.now() - 30 * 60 * 1000,
+    weather: {current: {temperature_2m: 70, weather_code: 0}}};
+  const h = loadPkjs({store: {wx2: JSON.stringify(thirtyMinOld)}, geo});
+  h.listeners.ready();
+  assert.equal(h.xhrs.length, 0, '30-min-old cache stays fresh across notification relaunch');
+  h.listeners.appmessage({payload: {CMD: 1}});
+  assert.equal(h.xhrs.length, 1, 'hourly CMD 1 refreshes cache older than 15 minutes');
+});
+
+test('coarse cell-tower jitter inside accuracy radius does not wake GPS or refetch', () => {
+  const geo = recordingGeo();
+  const h = loadPkjs({store: {wx2: JSON.stringify(freshCache())}, geo});
+  h.listeners.ready();
+  assert.equal(geo.calls.length, 1);
+  // 0.025 deg (~2.8 km) away, but accuracy is +/-5000 m so cached place is inside the error circle.
+  geo.calls[0].ok(fix(30.025, -97, 5000));
+  assert.equal(geo.calls.length, 1, 'does not wake GPS on coarse cell jitter');
+  assert.equal(h.xhrs.length, 0, 'does not move cached forecast on uncertain fix');
+});
+
+test('tight network fix in a new place skips GPS completely', () => {
+  const geo = recordingGeo();
+  const h = loadPkjs({store: {wx2: JSON.stringify(freshCache())}, geo});
+  h.listeners.ready();
+  geo.calls[0].ok(fix(30.3, -97, 50));
+  assert.equal(geo.calls.length, 1, 'tight network fix needs no GPS');
+  assert.equal(new URL(h.xhrs[0].url).searchParams.get('latitude'), '30.3');
+});
+
+test('move-check timer backs off to 30m when stationary or overnight and drops to 10m when moving', () => {
+  const makeDate = (h) => class FakeDate extends Date {
+    constructor(...args) { super(...(args.length ? args : [new Date(2026, 8, 9, h, 0, 0).getTime()])); }
+    static now() { return new Date(2026, 8, 9, h, 0, 0).getTime(); }
+  };
+  const geo = recordingGeo();
+  const day = loadPkjs({store: {wx2: JSON.stringify(freshCache())}, geo, Date: makeDate(14)});
+  day.listeners.ready();
+  assert.equal(day.timers.at(-1).delay, 20 * 60 * 1000, 'daytime base interval is 20m');
+  geo.calls.at(-1).ok(fix(30.001, -97, 100)); // stillChecks = 1
+  day.timers.at(-1).fn();
+  geo.calls.at(-1).ok(fix(30.001, -97, 100)); // stillChecks = 2
+  day.timers.at(-1).fn();
+  assert.equal(day.timers.at(-1).delay, 30 * 60 * 1000, 'backs off to 30m once stationary');
+  // Now move to a new place -> drops to 10m.
+  geo.calls.at(-1).ok(fix(30.3, -97, 50));
+  day.timers.at(-1).fn();
+  assert.equal(day.timers.at(-1).delay, 10 * 60 * 1000, 'tracks every 10m while moving');
+
+  const night = loadPkjs({store: {wx2: JSON.stringify(freshCache())}, geo: recordingGeo(), Date: makeDate(2)});
+  night.listeners.ready();
+  assert.equal(night.timers.at(-1).delay, 30 * 60 * 1000, 'overnight interval is 30m');
+});
+
+test('pkjs delivers a theme change made while an identical payload is already in flight', () => {
+  const h = loadPkjs({store: {wx2: JSON.stringify(freshCache())}});
+  h.listeners.ready();
+  assert.equal(h.sent.length, 1);
+  assert.equal(h.sent[0].dict.THEME, 0);
+  h.listeners.webviewclosed({response: encodeURIComponent(JSON.stringify({units: 'F', theme: 'white'}))});
+  assert.equal(h.sent.length, 1, 'waits for in-flight send');
+  h.sent[0].ok();
+  assert.equal(h.sent.length, 2, 'resends with updated theme once first settles');
+  assert.equal(h.sent[1].dict.THEME, 2);
+});
+
+test('pkjs sends theme-only update when settings are saved offline before any forecast exists', () => {
+  const h = loadPkjs();
+  h.listeners.webviewclosed({response: encodeURIComponent(JSON.stringify({units: 'F', theme: 'black'}))});
+  assert.equal(h.sent.length, 1);
+  assert.deepEqual({...h.sent[0].dict}, {THEME: 1});
+});
+
+test('pkjs samePlace wraps across the antimeridian', () => {
+  const h = loadPkjs();
+  assert.equal(vm.runInContext('samePlace(16.5, 179.995, 16.5, -179.995)', h.context), true);
+  assert.equal(vm.runInContext('samePlace(16.5, 179.95, 16.5, -179.95)', h.context), false);
 });

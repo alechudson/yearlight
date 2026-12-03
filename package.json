@@ -7,13 +7,10 @@
     "pebble-app"
   ],
   "private": true,
-  "dependencies": {
-    "@moddable/pebbleproxy": "^0.2.0"
-  },
   "pebble": {
     "displayName": "Yearlight",
     "uuid": "cf9c0d01-1aa2-44b2-a79f-644baa16d24c",
-    "projectType": "moddable",
+    "projectType": "native",
     "sdkVersion": "3",
     "enableMultiJS": true,
     "targetPlatforms": [

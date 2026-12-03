@@ -4,11 +4,18 @@ var lastTheme = -1;
 var sending = false;
 var delivered = false;
 var wxGen = 0;
+var activeWxXhr = null;
+var stillChecks = 0;
+var moving = false;
 var CACHE_KEY = "wx2";
+var ACK_KEY = "ack1";
 var CACHE_FRESH_MS = 15 * 60 * 1000;
-var MOVE_CHECK_MS = 10 * 60 * 1000;
+var LAUNCH_FRESH_MS = 50 * 60 * 1000;
+var MOVE_CHECK_MS = 20 * 60 * 1000;
+var MOVING_CHECK_MS = 10 * 60 * 1000;
+var IDLE_MOVE_CHECK_MS = 30 * 60 * 1000;
 var LOC_CHECK_KEY = "loc1";
-var RELAUNCH_LOC_MS = 5 * 60 * 1000;
+var RELAUNCH_LOC_MS = 10 * 60 * 1000;
 var SETTINGS_KEY = "cfg1";
 
 var THEMES = ["classic", "black", "white", "gray", "black-gray"];
@@ -78,6 +85,8 @@ function sendToWatch(data) {
 		sendTries = 0;
 		if (outgoing !== null && outgoing !== "E")
 			delivered = true;
+		if (outgoing !== "E")
+			writeAck(outgoing, outgoingTheme);
 		if (lastPayload !== outgoing || lastTheme !== outgoingTheme)
 			sendToWatch(lastPayload);
 	}, function () {
@@ -105,8 +114,26 @@ function writeCache(data) {
 	} catch (e) {}
 }
 
-function cacheFresh(cache) {
-	return cache && isFinite(cache.updatedAt) && Date.now() - cache.updatedAt < CACHE_FRESH_MS;
+function cacheFresh(cache, windowMs) {
+	var limit = windowMs === undefined ? CACHE_FRESH_MS : windowMs;
+	return cache && isFinite(cache.updatedAt) && Date.now() - cache.updatedAt < limit;
+}
+
+function readAck() {
+	try {
+		var saved = JSON.parse(localStorage.getItem(ACK_KEY));
+		if (!saved || typeof saved.t !== "number")
+			return null;
+		return { p: saved.p === undefined ? null : saved.p, t: saved.t };
+	} catch (e) {
+		return null;
+	}
+}
+
+function writeAck(payload, themeIndex) {
+	try {
+		localStorage.setItem(ACK_KEY, JSON.stringify({ p: payload, t: themeIndex }));
+	} catch (e) {}
 }
 
 function readLastCheck() {
@@ -156,6 +183,9 @@ function slimWeather(data) {
 function fetchWeather(lat, lon) {
 	console.log("pkjs weather " + lat + "," + lon);
 	var gen = ++wxGen;
+	if (activeWxXhr && typeof activeWxXhr.abort === "function") {
+		try { activeWxXhr.abort(); } catch (e) {}
+	}
 	// Open-Meteo forecast API, CC BY 4.0: https://open-meteo.com/
 	var url = "https://api.open-meteo.com/v1/forecast"
 		+ "?latitude=" + lat
@@ -165,9 +195,12 @@ function fetchWeather(lat, lon) {
 		+ "&timeformat=unixtime&timezone=auto"
 		+ "&temperature_unit=fahrenheit&forecast_days=2&past_days=1";
 	var xhr = new XMLHttpRequest();
+	activeWxXhr = xhr;
 	xhr.open("GET", url, true);
 	xhr.timeout = 15000;
 	xhr.onload = function () {
+		if (activeWxXhr === xhr)
+			activeWxXhr = null;
 		if (gen !== wxGen)
 			return;
 		if (xhr.status < 200 || xhr.status > 299) {
@@ -188,11 +221,15 @@ function fetchWeather(lat, lon) {
 		}
 	};
 	xhr.onerror = function () {
+		if (activeWxXhr === xhr)
+			activeWxXhr = null;
 		if (gen !== wxGen)
 			return;
 		fail("wx net", lat, lon);
 	};
 	xhr.ontimeout = function () {
+		if (activeWxXhr === xhr)
+			activeWxXhr = null;
 		if (gen !== wxGen)
 			return;
 		fail("wx timeout", lat, lon);
@@ -247,6 +284,18 @@ function samePlace(aLat, aLon, bLat, bLon) {
 	return Math.abs(aLat - bLat) < 0.02 && Math.abs(dLon) < 0.02;
 }
 
+function approxDistM(aLat, aLon, bLat, bLon) {
+	var dLat = (aLat - bLat) * 111320;
+	var dLon = (((aLon - bLon) % 360 + 540) % 360 - 180) * 111320 * Math.cos((aLat + bLat) * Math.PI / 360);
+	return Math.sqrt(dLat * dLat + dLon * dLon);
+}
+
+function clearTimer(id) {
+	if (id !== null && typeof clearTimeout === "function")
+		clearTimeout(id);
+	return null;
+}
+
 // Some phones ignore maximumAge and hand back an old position with a tight
 // accuracy, which would pin the forecast to where the phone used to be. Only a
 // plausible millisecond timestamp is trusted; the emulator sends a wrapped one.
@@ -267,7 +316,8 @@ function readFix(pos, maxAge) {
 
 // A network fix starts the forecast quickly. A fresh GPS fix replaces it when
 // the phone reports a tighter accuracy and the point has moved. A light check
-// only takes the network fix, and runs GPS when that fix leaves the cached place.
+// only takes the network fix, and runs GPS only when that fix clearly leaves
+// the cached place beyond its own uncertainty radius.
 function locateThenWeather(light) {
 	var cache = readCache();
 	var published = null;
@@ -275,19 +325,27 @@ function locateThenWeather(light) {
 	var best = null;
 	var pending = 0;
 	var fineStarted = false;
+	var fineTimer = null;
+	var giveUpTimer = null;
 
 	function publish(fix) {
+		giveUpTimer = clearTimer(giveUpTimer);
 		if (published && samePlace(published.lat, published.lon, fix.lat, fix.lon))
 			return;
 		if (!published && cache && samePlace(cache.lat, cache.lon, fix.lat, fix.lon)) {
 			published = fix;
+			stillChecks++;
+			moving = false;
 			return;
 		}
 		published = fix;
+		stillChecks = 0;
+		moving = !!cache;
 		fetchWeather(fix.lat, fix.lon);
 	}
 
 	function giveUp() {
+		giveUpTimer = null;
 		if (finished || published)
 			return;
 		finished = true;
@@ -313,10 +371,31 @@ function locateThenWeather(light) {
 			var fix = readFix(pos, maxAge);
 			console.log("pkjs " + (high ? "gps " : "net ")
 				+ (fix ? fix.lat + "," + fix.lon + " ±" + Math.round(fix.accuracy) : "bad"));
-			var settled = cache && fix && fix.accuracy <= 1500 && samePlace(cache.lat, cache.lon, fix.lat, fix.lon);
-			if (settled)
+			var settled = false;
+			var likelyMoved = false;
+			if (!high && cache && fix) {
+				var same = samePlace(cache.lat, cache.lon, fix.lat, fix.lon);
+				if (fix.accuracy <= 1500)
+					settled = true;
+				else if (!same) {
+					if (approxDistM(cache.lat, cache.lon, fix.lat, fix.lon) > fix.accuracy)
+						likelyMoved = true;
+					else if (light) {
+						// Cached place is still inside this coarse cell fix's error radius.
+						settled = true;
+						stillChecks++;
+						moving = false;
+						fix = null;
+					}
+				} else if (light) {
+					settled = true;
+				}
+			}
+			if (settled) {
 				fineStarted = true;
-			if (!high && !settled && (!light || (fix && !samePlace(cache.lat, cache.lon, fix.lat, fix.lon))))
+				fineTimer = clearTimer(fineTimer);
+			}
+			if (!high && !settled && (!light || likelyMoved))
 				startFine();
 			note(fix);
 		}, function (err) {
@@ -329,6 +408,7 @@ function locateThenWeather(light) {
 	}
 
 	function startFine() {
+		fineTimer = clearTimer(fineTimer);
 		if (fineStarted)
 			return;
 		fineStarted = true;
@@ -344,17 +424,17 @@ function locateThenWeather(light) {
 	ask(false, 5000, light ? 120000 : 60000);
 	if (light)
 		return;
-	setTimeout(startFine, 5000);
+	fineTimer = setTimeout(startFine, 5000);
 	if (!cache)
-		setTimeout(giveUp, 27000);
+		giveUpTimer = setTimeout(giveUp, 27000);
 }
 
 // Watchfaces relaunch after every notification or menu visit. A fresh
 // forecast only needs a cheap check that the phone hasn't moved; a stale one
 // is refetched for the cached place while the new fix comes in.
-function refresh() {
+function refresh(windowMs) {
 	var cache = readCache();
-	if (cacheFresh(cache)) {
+	if (cacheFresh(cache, windowMs)) {
 		locateThenWeather(true);
 		return;
 	}
@@ -363,29 +443,65 @@ function refresh() {
 	locateThenWeather(false);
 }
 
-// The watch asks hourly for weather; the phone only takes a cheap network fix
-// in between so a stationary phone does not wake GPS or refetch every 20 minutes.
+function nextMoveDelay() {
+	if (moving)
+		return MOVING_CHECK_MS;
+	var hour = new Date().getHours();
+	if (hour < 6 || stillChecks >= 2)
+		return IDLE_MOVE_CHECK_MS;
+	return MOVE_CHECK_MS;
+}
+
+// The watch asks hourly for weather; the phone takes cheap network move checks
+// in between, backing off to 30 minutes when stationary or overnight.
 function scheduleMoveCheck() {
 	setTimeout(function () {
 		locateThenWeather(true);
 		scheduleMoveCheck();
-	}, MOVE_CHECK_MS);
+	}, nextMoveDelay());
+}
+
+function syncOnLaunch(forceReplay) {
+	var cache = readCache();
+	var themeIndex = THEMES.indexOf(readSettings().theme);
+	if (cache) {
+		var cachedWire = wirePayload(cache);
+		var ack = readAck();
+		if (forceReplay || !ack || ack.p !== cachedWire || ack.t !== themeIndex)
+			sendToWatch(cache);
+		else {
+			lastPayload = cachedWire;
+			lastTheme = themeIndex;
+			delivered = true;
+		}
+	} else if (forceReplay) {
+		sendToWatch(null);
+	} else {
+		var ackOnly = readAck();
+		if (ackOnly && ackOnly.t !== themeIndex)
+			sendToWatch(null);
+	}
+	if (!cacheFresh(cache, LAUNCH_FRESH_MS))
+		refresh(LAUNCH_FRESH_MS);
+	else if (Date.now() - readLastCheck() >= RELAUNCH_LOC_MS)
+		locateThenWeather(true);
 }
 
 Pebble.addEventListener("ready", function () {
 	console.log("pkjs ready");
-	var cache = readCache();
-	if (cache)
-		sendToWatch(cache);
-	if (!cacheFresh(cache) || Date.now() - readLastCheck() >= RELAUNCH_LOC_MS)
-		refresh();
+	syncOnLaunch(false);
 	scheduleMoveCheck();
 });
 
 Pebble.addEventListener("appmessage", function (e) {
-	if (!(e.payload && e.payload.CMD))
+	var cmd = e.payload && e.payload.CMD;
+	if (!cmd)
 		return;
-	refresh();
+	if (cmd === 2) {
+		syncOnLaunch(true);
+		return;
+	}
+	refresh(CACHE_FRESH_MS);
 });
 
 function settingsPage(settings) {
